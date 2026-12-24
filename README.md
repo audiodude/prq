@@ -77,12 +77,14 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `o` / `l` | open the PR diff in the browser / run log |
 | `p` | push the fix commits to the contributor's branch |
 | `s` / `e` | send the draft as a "request changes" review / edit it first |
+| `b` | bingo: push the fix commits (if any), approve and merge, with one confirmation |
 | `a` / `m` | approve / approve and merge (or enqueue, if the branch has a merge queue). If required checks are still running, the poller merges once they pass |
 | `r` | re-review at the current head |
+| `t` | reply to the reviewer about its review, e.g. "fix the second nit too". It runs a follow-up on the same head that keeps its earlier fixes and updates the review, patches and draft comment |
 | `ctrl-r` | sync with GitHub now |
 | `?` | switch the preview layout |
 
-Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `review`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
+Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
 
 **Holding a PR:** label it `on-hold` on GitHub. It's listed under ON HOLD and `prq approve --merge` refuses it. Remove the label to release it.
 

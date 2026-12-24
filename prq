@@ -139,8 +139,10 @@ def db() -> sqlite3.Connection:
     for col, typ in (("my_review", "TEXT"), ("my_review_sha", "TEXT"), ("my_review_key", "TEXT"), ("held", "INTEGER")):
         if col not in cols:
             con.execute(f"ALTER TABLE prs ADD COLUMN {col} {typ}")
-    if "phase" not in {r["name"] for r in con.execute("PRAGMA table_info(runs)")}:
-        con.execute("ALTER TABLE runs ADD COLUMN phase TEXT")
+    run_cols = {r["name"] for r in con.execute("PRAGMA table_info(runs)")}
+    for col in ("phase", "note"):  # note: your instruction for a follow-up run (`prq tell`)
+        if col not in run_cols:
+            con.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return con
 
 
@@ -512,7 +514,7 @@ def latest_done(con, pr: int, exclude_sha: str | None = None):
     return con.execute(q + " ORDER BY id DESC LIMIT 1", args).fetchone()
 
 
-def enqueue(cfg, con, pr: int, sha: str, force=False) -> bool:
+def enqueue(cfg, con, pr: int, sha: str, force=False, note: str | None = None) -> bool:
     rows = con.execute("SELECT status FROM runs WHERE pr=? AND sha=?", (pr, sha)).fetchall()
     statuses = [r["status"] for r in rows]
     if any(s in ("queued", "running") for s in statuses):
@@ -520,7 +522,7 @@ def enqueue(cfg, con, pr: int, sha: str, force=False) -> bool:
     if not force and ("done" in statuses or statuses.count("failed") >= cfg["max_attempts"]):
         return False
     con.execute("UPDATE runs SET status='superseded' WHERE pr=? AND status='queued'", (pr,))
-    con.execute("INSERT INTO runs(pr, sha, status, created) VALUES(?,?,'queued',?)", (pr, sha, time.time()))
+    con.execute("INSERT INTO runs(pr, sha, status, created, note) VALUES(?,?,'queued',?,?)", (pr, sha, time.time(), note))
     return True
 
 
@@ -640,10 +642,18 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         run("git", "-C", co, "update-ref", f"refs/prq/reviewed/{n}/{sha}", sha)
         base_sha = run("git", "-C", co, "rev-parse", f"origin/{pr['base_ref']}")
 
-    prev = latest_done(con, n, exclude_sha=sha)
-    prev_sha = prev["sha"] if prev else None
-    if prev_sha and subprocess.run(["git", "-C", co, "cat-file", "-e", f"{prev_sha}^{{commit}}"], capture_output=True).returncode != 0:
+    note = r["note"]
+    if note:  # follow-up: builds on the review of this same head
+        prev = con.execute("SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' ORDER BY id DESC LIMIT 1",
+                           (n, sha)).fetchone()
+        if not prev:
+            raise Fail(f"no finished review of {sha[:8]} to follow up on")
         prev_sha = None
+    else:
+        prev = latest_done(con, n, exclude_sha=sha)
+        prev_sha = prev["sha"] if prev else None
+        if prev_sha and subprocess.run(["git", "-C", co, "cat-file", "-e", f"{prev_sha}^{{commit}}"], capture_output=True).returncode != 0:
+            prev_sha = None
 
     # A standalone repo borrowing main's objects read-only through alternates:
     # the sandbox can't write to the real .git (hooks, config), and the host
@@ -660,6 +670,10 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
     run(*g, "reset", "-q", "--hard", env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
     run(*g, "config", "user.name", run("git", "-C", co, "config", "user.name"))
     run(*g, "config", "user.email", run("git", "-C", co, "config", "user.email"))
+    # A follow-up starts from the fixes it already made, unless they're pushed (then they're in the head).
+    carried = patches_of(prev) if note and prev["acted"] != "pushed" else []
+    if carried:
+        run(*g, "am", "-q", *carried, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
 
     inp = rundir / "in"
     (inp / "issues").mkdir(parents=True)
@@ -679,7 +693,29 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         (inp / "issues" / f"{m}.json").write_text(json.dumps(issue, indent=2))
 
     prev_block, prev_input = "", ""
-    if prev:
+    if note:
+        prev_dir = inp / "prev"
+        prev_dir.mkdir()
+        for f in ("REVIEW.md", "result.json"):
+            if (Path(prev["dir"]) / "out" / f).exists():
+                shutil.copy(Path(prev["dir"]) / "out" / f, prev_dir / f)
+        prev_input = "- `/in/prev/REVIEW.md`, `/in/prev/result.json`: your review of this head, which the maintainer is replying to."
+        earlier = [x["note"] for x in con.execute(
+            "SELECT note FROM runs WHERE pr=? AND sha=? AND status='done' AND note IS NOT NULL ORDER BY id", (n, sha))]
+        quote = lambda s: "\n".join("> " + line for line in s.strip().splitlines())  # noqa: E731
+        prev_block = (
+            (f"- your {plural(len(carried), 'fix commit')} from that review are already applied on top of the PR head "
+             f"(`git log {sha}..pr`).\n" if carried else "")
+            + "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and replied:\n\n"
+            + quote(note) + "\n\n"
+            + ("Earlier replies on this head, already handled:\n\n" + "\n\n".join(map(quote, earlier)) + "\n\n" if earlier else "")
+            + "Do what they ask. Keep your earlier fix commits unless they say otherwise; re-run only the checks the "
+            "change affects. Then redo steps 3-5 for the whole PR: export every fix commit (step 3's format-patch "
+            "includes the earlier ones), and write REVIEW.md, the findings and author_comment as one complete, "
+            "current review (a finding you've now fixed becomes owner `me`, fixed). Mention the reply and what you did "
+            "about it in the summary.\n"
+        )
+    elif prev:
         prev_dir = inp / "prev"
         prev_dir.mkdir()
         old = Path(prev["dir"]) / "out/REVIEW.md"
@@ -924,6 +960,35 @@ def cmd_review(cfg, args):
         print("started prq-poll.service; follow with `journalctl --user -fu prq-poll`")
 
 
+def cmd_tell(cfg, args):
+    """Reply to the reviewer about its review ("fix the second nit too"): a follow-up run on
+    the same head that starts from the earlier fix commits and redoes the review outputs."""
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    head = con.execute("SELECT head_sha FROM prs WHERE number=?", (n,)).fetchone()["head_sha"]
+    if r["sha"] != head:
+        raise Fail(f"#{n} moved to {head[:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    msg = " ".join(args.message).strip()
+    if not msg:
+        if args.edit:
+            with tempfile.NamedTemporaryFile("w+", suffix=".md", delete=False) as f:
+                pass
+            subprocess.run([os.environ.get("EDITOR", "vi"), f.name])
+            msg = Path(f.name).read_text().strip()
+            os.unlink(f.name)
+        else:
+            with contextlib.suppress(EOFError):
+                msg = input(f"Tell the reviewer about #{n} (blank cancels): ").strip()
+    if not msg:
+        print("Nothing sent.")
+        return
+    if not enqueue(cfg, con, n, head, force=True, note=msg):
+        raise Fail(f"#{n} already has a review queued or running; tell it once that finishes")
+    run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+    print(f"#{n}: follow-up queued.")
+
+
 def latest_run(con, n: int):
     return con.execute("SELECT * FROM runs WHERE pr=? ORDER BY id DESC LIMIT 1", (n,)).fetchone()
 
@@ -968,7 +1033,7 @@ def review_step(con, p) -> tuple[str, str]:
     n, head = p["number"], p["head_sha"]
     r, done = latest_run(con, n), latest_done(con, n)
     if r and r["status"] in ("queued", "running"):  # includes forced re-reviews of the same head
-        return "reviewing", live_step(con, r, "re-review" if done else "review")
+        return "reviewing", live_step(con, r, "follow-up" if r["note"] else "re-review" if done else "review")
     if not (done and done["sha"] == head):
         what = "re-review" if done else "review"
         if r and r["status"] == "failed" and r["sha"] == head:
@@ -1040,8 +1105,9 @@ def cmd_ls(cfg, args):
         print(f"{lead}{paint(vpad(step, sw), GROUP[g][3])}  {title}")
 
 
-UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review\n"
-           "p push fixes  s send back  e edit+send  a approve  m approve+merge  ^r refresh  ? layout  q quit")
+UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell reviewer\n"
+           "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (push+approve+merge)\n"
+           "^r refresh  ? layout  q quit")
 
 
 def ui_header(cfg, con, syncing: bool) -> str:
@@ -1126,7 +1192,9 @@ def cmd_ui(cfg, args):
         "e": act("send --edit"),
         "a": act("approve"),
         "m": act("approve --merge"),
+        "b": act("bingo"),
         "r": act("review"),
+        "t": act("tell"),
         "l": f"execute({me_} log {{1}} 2>&1 | less -R -+F)",
         "o": f"execute({me_} open {{1}}; {pause})" if os.environ.get("SSH_CONNECTION")
         else f"execute-silent({me_} open {{1}})",
@@ -1259,6 +1327,7 @@ def cmd_show(cfg, args):
             f"**PR #{args.pr}** @ `{r['sha'][:8]}` · verdict **{res['verdict']}**"
             + (f" ({r['acted']})" if r["acted"] else ""),
             "",
+            *(["> **You:** " + "\n> ".join(r["note"].splitlines()), ""] if r["note"] else []),
             res["summary"],
             "",
         ]
@@ -1343,9 +1412,8 @@ def cmd_push(cfg, args):
         (n, new, r["sha"], r["base_sha"], time.time(), time.time(), time.time(), r["dir"], r["verdict"], r["summary"], r["result"]),
     )
     con.execute("UPDATE prs SET head_sha=? WHERE number=?", (new, n))
-    if args.comment or (not args.yes and confirm("Comment on the PR with the list of fixes?", False)):
-        with step("Commenting"):
-            run("gh", "pr", "comment", str(n), "-R", cfg["repo"], "--body", f"I pushed a few fixes:\n\n{subjects}")
+    with step("Commenting"):
+        run("gh", "pr", "comment", str(n), "-R", cfg["repo"], "--body", f"I pushed a few fixes:\n\n{subjects}")
 
 
 def cmd_send(cfg, args):
@@ -1399,6 +1467,40 @@ def cmd_approve(cfg, args):
             acted, detail = merge(cfg, args.pr)
             con.execute("UPDATE runs SET acted=? WHERE id=?", (acted, r["id"]))
         print(detail)
+
+
+def cmd_bingo(cfg, args):
+    """Push the fixes (if any), approve, and merge, behind one confirmation."""
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    patches = [] if r["acted"] == "pushed" else patches_of(r)
+    # Refuse up front what approve --merge would refuse, so nothing gets pushed for a merge that can't happen.
+    with step(f"Checking #{n} on GitHub"):
+        pv = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,labels")
+    if pv["headRefOid"] != r["sha"]:
+        raise Fail(f"#{n} moved to {pv['headRefOid'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    if any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
+        raise Fail(f"#{n} is labelled {cfg['hold_label']}; remove the label to merge it")
+    for p in patches:
+        # format-patch folds long subjects onto indented continuation lines.
+        m = re.search(r"^Subject: (?:\[PATCH[^\]]*\] )?(.*(?:\n[ \t].*)*)", Path(p).read_text(), re.M)
+        print(f"  - {' '.join(m[1].split()) if m else Path(p).name}")
+    what = f"Push {plural(len(patches), 'fix commit')}, approve" if patches else "Approve"
+    if not confirm(f"{what} and merge #{n}?", args.yes):
+        return
+    if patches:
+        cmd_push(cfg, argparse.Namespace(pr=n, yes=True))
+        new = require_done(con, n)["sha"]
+        # GitHub's PR head lags a push by a few seconds; approving before it catches up would approve the old head.
+        with step(f"Waiting for GitHub to see {new[:8]}"):
+            for _ in range(30):
+                if gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid")["headRefOid"] == new:
+                    break
+                time.sleep(2)
+            else:
+                raise Fail(f"#{n}: GitHub still shows the old head after 60s; `prq approve {n} --merge` finishes")
+    cmd_approve(cfg, argparse.Namespace(pr=n, merge=True, yes=True))
 
 
 CHECK_FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -1568,10 +1670,13 @@ def main():
     s.add_argument("--comment", action="store_true", help="show only the draft author comment")
     s.add_argument("--color", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--width", type=int, help=argparse.SUPPRESS)
+    s = sub.add_parser("tell", help="reply to the reviewer about its review (e.g. 'fix the second nit too'); runs a follow-up")
+    s.add_argument("pr", type=int)
+    s.add_argument("message", nargs="*", help="what to tell it (prompted for when omitted)")
+    s.add_argument("-e", "--edit", action="store_true", help="write the message in $EDITOR")
     s = sub.add_parser("push", help="apply the fix commits on the reviewed head and push them to the contributor's branch")
     s.add_argument("pr", type=int)
     s.add_argument("-y", "--yes", action="store_true")
-    s.add_argument("--comment", action="store_true", help="also comment with the list of fixes")
     s = sub.add_parser("send", help="post the draft author comment as a 'request changes' review")
     s.add_argument("pr", type=int)
     s.add_argument("-e", "--edit", action="store_true", help="edit the comment first")
@@ -1579,6 +1684,9 @@ def main():
     s = sub.add_parser("approve", help="approve the PR (optionally merge)")
     s.add_argument("pr", type=int)
     s.add_argument("--merge", action="store_true")
+    s.add_argument("-y", "--yes", action="store_true")
+    s = sub.add_parser("bingo", help="push the fix commits (if any), approve and merge, with one confirmation")
+    s.add_argument("pr", type=int)
     s.add_argument("-y", "--yes", action="store_true")
     sub.add_parser("log", help="show logs of the latest run").add_argument("pr", type=int)
     sub.add_parser("open", help="open the PR's diff in the browser").add_argument("pr", type=int)

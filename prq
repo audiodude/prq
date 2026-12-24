@@ -141,7 +141,8 @@ def db() -> sqlite3.Connection:
         if col not in cols:
             con.execute(f"ALTER TABLE prs ADD COLUMN {col} {typ}")
     run_cols = {r["name"] for r in con.execute("PRAGMA table_info(runs)")}
-    for col in ("phase", "note"):  # note: your instruction for a follow-up run (`prq tell`)
+    # note: your instruction for a follow-up run (`prq tell`); kind: 'resolve' for `prq resolve` runs
+    for col in ("phase", "note", "kind"):
         if col not in run_cols:
             con.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT")
     return con
@@ -420,7 +421,8 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
         # GitHub computes mergeability lazily: UNKNOWN (the list call starts the computation) keeps the last value.
         conflicts = {"CONFLICTING": 1, "MERGEABLE": 0}.get(p.get("mergeable"))
         old = con.execute("SELECT conflicts FROM prs WHERE number=?", (p["number"],)).fetchone()
-        if eligible and conflicts == 1 and old and old["conflicts"] == 0:
+        held = int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or []))
+        if eligible and not held and conflicts == 1 and old and old["conflicts"] == 0:
             log(f"#{p['number']}: now conflicts with {p['baseRefName']}")
             notify(cfg, f"PR #{p['number']}: merge conflict", f"{p['title']} now conflicts with {p['baseRefName']}.")
         con.execute(
@@ -435,7 +437,7 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
                 p["number"], author, p["title"], p["url"],
                 (p.get("headRepositoryOwner") or {}).get("login"), (p.get("headRepository") or {}).get("name"),
                 p["headRefName"], p["headRefOid"], p["baseRefName"], int(p["isDraft"]), int(eligible), p["updatedAt"],
-                int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or [])), conflicts,
+                held, conflicts,
             ),
         )
         seen.append(p["number"])
@@ -523,7 +525,7 @@ def latest_done(con, pr: int, exclude_sha: str | None = None):
     return con.execute(q + " ORDER BY id DESC LIMIT 1", args).fetchone()
 
 
-def enqueue(cfg, con, pr: int, sha: str, force=False, note: str | None = None) -> bool:
+def enqueue(cfg, con, pr: int, sha: str, force=False, note: str | None = None, kind: str | None = None) -> bool:
     rows = con.execute("SELECT status FROM runs WHERE pr=? AND sha=?", (pr, sha)).fetchall()
     statuses = [r["status"] for r in rows]
     if any(s in ("queued", "running") for s in statuses):
@@ -531,7 +533,8 @@ def enqueue(cfg, con, pr: int, sha: str, force=False, note: str | None = None) -
     if not force and ("done" in statuses or statuses.count("failed") >= cfg["max_attempts"]):
         return False
     con.execute("UPDATE runs SET status='superseded' WHERE pr=? AND status='queued'", (pr,))
-    con.execute("INSERT INTO runs(pr, sha, status, created, note) VALUES(?,?,'queued',?,?)", (pr, sha, time.time(), note))
+    con.execute("INSERT INTO runs(pr, sha, status, created, note, kind) VALUES(?,?,'queued',?,?,?)",
+                (pr, sha, time.time(), note, kind))
     return True
 
 
@@ -651,8 +654,8 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         run("git", "-C", co, "update-ref", f"refs/prq/reviewed/{n}/{sha}", sha)
         base_sha = run("git", "-C", co, "rev-parse", f"origin/{pr['base_ref']}")
 
-    note = r["note"]
-    if note:  # follow-up: builds on the review of this same head
+    note, resolving = r["note"], r["kind"] == "resolve"
+    if note or resolving:  # follow-up: builds on the review of this same head
         prev = con.execute("SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' ORDER BY id DESC LIMIT 1",
                            (n, sha)).fetchone()
         if not prev:
@@ -680,9 +683,16 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
     run(*g, "config", "user.name", run("git", "-C", co, "config", "user.name"))
     run(*g, "config", "user.email", run("git", "-C", co, "config", "user.email"))
     # A follow-up starts from the fixes it already made, unless they're pushed (then they're in the head).
-    carried = patches_of(prev) if note and prev["acted"] != "pushed" else []
-    if carried:
-        run(*g, "am", "-q", *carried, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+    followup = bool(note or resolving)
+    carried_n, carried_bundle = 0, None
+    if followup and prev["acted"] != "pushed":
+        if carried_bundle := bundle_of(prev):  # an earlier resolution: commits include a merge
+            run(*g, "fetch", "-q", carried_bundle, "+refs/heads/pr:refs/prq/carried")
+            run(*g, "reset", "-q", "--hard", "refs/prq/carried", env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+            carried_n = json.loads(prev["result"])["fix_commits"]
+        elif carried := patches_of(prev):
+            run(*g, "am", "-q", *carried, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+            carried_n = len(carried)
 
     inp = rundir / "in"
     (inp / "issues").mkdir(parents=True)
@@ -702,7 +712,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         (inp / "issues" / f"{m}.json").write_text(json.dumps(issue, indent=2))
 
     prev_block, prev_input = "", ""
-    if note:
+    if followup:
         prev_dir = inp / "prev"
         prev_dir.mkdir()
         for f in ("REVIEW.md", "result.json"):
@@ -713,17 +723,41 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             "SELECT note FROM runs WHERE pr=? AND sha=? AND status='done' AND note IS NOT NULL ORDER BY id", (n, sha))]
         quote = lambda s: "\n".join("> " + line for line in s.strip().splitlines())  # noqa: E731
         prev_block = (
-            (f"- your {plural(len(carried), 'fix commit')} from that review are already applied on top of the PR head "
-             f"(`git log {sha}..pr`).\n" if carried else "")
-            + "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and replied:\n\n"
-            + quote(note) + "\n\n"
+            (f"- your {plural(carried_n, 'fix commit')} from that review are already on top of the PR head "
+             f"(`git log {sha}..pr`).\n" if carried_n else "")
             + ("Earlier replies on this head, already handled:\n\n" + "\n\n".join(map(quote, earlier)) + "\n\n" if earlier else "")
-            + "Do what they ask. Keep your earlier fix commits unless they say otherwise; re-run only the checks the "
-            "change affects. Then redo steps 3-5 for the whole PR: export every fix commit (step 3's format-patch "
-            "includes the earlier ones), and write REVIEW.md, the findings and author_comment as one complete, "
-            "current review (a finding you've now fixed becomes owner `me`, fixed). Mention the reply and what you did "
-            "about it in the summary.\n"
         )
+        if resolving:
+            prev_block += (
+                f"\nThis is a conflict resolution. You already reviewed this head; the PR now conflicts with `main`. "
+                f"On branch `pr`, run `git merge main`, resolve every conflict keeping the intent of both sides, and "
+                f"commit the merge as `Merge main into {pr['head_ref']}` (keep git's list of conflicted files in the "
+                "message). Never rebase, squash or rewrite existing commits: the result is pushed to the contributor's "
+                "branch as a fast-forward. Re-run the checks covering the conflicted files and anything main changed "
+                "that the PR touches; fix fallout in separate commits after the merge.\n"
+                + ("\nThe maintainer added:\n\n" + quote(note) + "\n" if note else "")
+            )
+        else:
+            prev_block += (
+                "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and replied:\n\n"
+                + quote(note) + "\n\nDo what they ask. Keep your earlier fix commits unless they say otherwise; "
+                "re-run only the checks the change affects.\n"
+            )
+        prev_block += (
+            "\nThen redo steps 3-5 for the whole PR: export every fix commit (including the earlier ones), and write "
+            "REVIEW.md, the findings and author_comment as one complete, current review (a finding you've now fixed "
+            "becomes owner `me`, fixed). "
+            + ("Add a `## Conflict resolution` section listing each conflicted file and how you resolved it, and "
+               "re-check earlier findings against main's changes. " if resolving else
+               "Mention the reply and what you did about it in the summary. ")
+            + "\n"
+        )
+        if resolving or carried_bundle:
+            prev_block += (
+                "\n**Export differs from step 3:** your commits include a merge, which format-patch can't carry. "
+                f"Don't write /out/patches; run `git bundle create /out/fixes.bundle pr ^{sha} ^main` instead, and "
+                f"set fix_commits to `git rev-list --count pr ^{sha} ^main` (your commits, not the ones merged in).\n"
+            )
     elif prev:
         prev_dir = inp / "prev"
         prev_dir.mkdir()
@@ -838,7 +872,8 @@ def review(cfg, image: str, run_id: int):
         )
         mine = sum(f["owner"] == "me" for f in result["findings"])
         theirs = len(result["findings"]) - mine
-        patches = len(list((rundir / "out/patches").glob("*.patch")))
+        patches = (result["fix_commits"] if (rundir / "out/fixes.bundle").exists()
+                   else len(list((rundir / "out/patches").glob("*.patch"))))
         log(f"#{n} {sha[:8]}: {result['verdict']} ({patches} fix commits, {theirs} for the author)"
             f" in {fmt_dur(time.time() - t_start)}")
         if b := batch_progress(con, cfg):
@@ -998,12 +1033,61 @@ def cmd_tell(cfg, args):
     print(f"#{n}: follow-up queued.")
 
 
+def cmd_resolve(cfg, args):
+    """Have the reviewer merge the base branch into the PR and resolve the conflicts: a follow-up
+    on the reviewed head whose fixes (a merge commit plus any earlier fixes) come back as a bundle."""
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    p = con.execute("SELECT head_sha, conflicts, base_ref FROM prs WHERE number=?", (n,)).fetchone()
+    if r["sha"] != p["head_sha"]:
+        raise Fail(f"#{n} moved to {p['head_sha'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    if p["conflicts"] == 0:
+        raise Fail(f"#{n} merges cleanly into {p['base_ref']}; nothing to resolve")
+    msg = " ".join(args.message).strip() or None
+    if not enqueue(cfg, con, n, p["head_sha"], force=True, note=msg, kind="resolve"):
+        raise Fail(f"#{n} already has a review queued or running; resolve once that finishes")
+    run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+    print(f"#{n}: conflict resolution queued.")
+
+
 def latest_run(con, n: int):
     return con.execute("SELECT * FROM runs WHERE pr=? ORDER BY id DESC LIMIT 1", (n,)).fetchone()
 
 
 def patches_of(r) -> list[Path]:
     return sorted((Path(r["dir"]) / "out/patches").glob("*.patch")) if r and r["dir"] else []
+
+
+def bundle_of(r) -> Path | None:
+    """A `prq resolve` run's fixes: a git bundle, since they include a merge commit."""
+    b = Path(r["dir"]) / "out/fixes.bundle" if r and r["dir"] else None
+    return b if b and b.exists() else None
+
+
+def pending_fixes(r) -> int:
+    """Unpushed fix commits of a finished run."""
+    if not r or r["acted"] == "pushed":
+        return 0
+    if bundle_of(r):
+        return json.loads(r["result"])["fix_commits"]
+    return len(patches_of(r))
+
+
+def fix_range(r, tip: str = "HEAD") -> list[str]:
+    """Rev-list args for a run's fix commits: on top of the reviewed head, minus anything a
+    resolution merged in from the base branch."""
+    return [tip, f"^{r['sha']}", *([f"^{r['base_sha']}"] if r["base_sha"] else [])]
+
+
+def fetch_bundle(cfg, n: int, r) -> str:
+    """Fetch a resolve run's bundle into the checkout; return its tip, checked to build on the reviewed head."""
+    co, ref = cfg["checkout"], f"refs/prq/fixes/{n}"
+    run("git", "-C", co, "fetch", "-q", bundle_of(r), f"+refs/heads/pr:{ref}")
+    tip = run("git", "-C", co, "rev-parse", ref)
+    if subprocess.run(["git", "-C", co, "merge-base", "--is-ancestor", r["sha"], tip]).returncode != 0:
+        raise Fail(f"#{n}: the resolution doesn't build on the reviewed head {r['sha'][:8]}")
+    return tip
 
 
 # Triage groups, in the order they're worked: (key, heading, fzf tag, ANSI colour).
@@ -1035,17 +1119,23 @@ def triage(con, p) -> tuple[str, str]:
     if not p["eligible"]:
         return "skipped", "draft" if p["draft"] else "skipped"
     group, step = review_step(con, p)
-    if p["conflicts"] and group in ("merge", "push", "updated", "dequeued", "blocked", "queued"):
+    # Held PRs keep being reviewed; the step says what the review would have you do. A hold
+    # outranks conflicts: they get fixed when the hold lifts, so they're only noted.
+    if p["held"] and group not in ("queued", "reviewing"):
+        return "hold", step + (f" · conflicts with {p['base_ref']}" if p["conflicts"] else "")
+    done = latest_done(con, p["number"])
+    resolved = done and done["sha"] == p["head_sha"] and done["acted"] != "pushed" and bundle_of(done)
+    if p["conflicts"] and not resolved and group in ("merge", "push", "updated", "dequeued", "blocked", "queued"):
         group, step = "conflicts", f"conflicts with {p['base_ref']}; was: {step}"
-    # Held PRs keep being reviewed; the step says what the review would have you do.
-    return ("hold", step) if p["held"] and group not in ("queued", "reviewing") else (group, step)
+    return group, step
 
 
 def review_step(con, p) -> tuple[str, str]:
     n, head = p["number"], p["head_sha"]
     r, done = latest_run(con, n), latest_done(con, n)
     if r and r["status"] in ("queued", "running"):  # includes forced re-reviews of the same head
-        return "reviewing", live_step(con, r, "follow-up" if r["note"] else "re-review" if done else "review")
+        what = "resolve" if r["kind"] == "resolve" else "follow-up" if r["note"] else "re-review" if done else "review"
+        return "reviewing", live_step(con, r, what)
     if not (done and done["sha"] == head):
         what = "re-review" if done else "review"
         if r and r["status"] == "failed" and r["sha"] == head:
@@ -1063,8 +1153,10 @@ def review_step(con, p) -> tuple[str, str]:
     if done["acted"] == "sent" or (mine == "CHANGES_REQUESTED" and mine_at_head):
         return "waiting", "changes requested"
     res = json.loads(done["result"])
-    unpushed = 0 if done["acted"] == "pushed" else len(patches_of(done))
+    unpushed = pending_fixes(done)
     theirs = sum(f["owner"] == "author" and not f["fixed"] for f in res["findings"])
+    if unpushed and bundle_of(done):  # a resolution: pushing it is what clears the conflict
+        return "push", f"push resolution ({plural(unpushed, 'commit')})"
     if done["acted"] == "approved" or (mine == "APPROVED" and mine_at_head):
         group, step = "merge", "approved; merge"
     elif res["verdict"] == "close":
@@ -1117,7 +1209,7 @@ def cmd_ls(cfg, args):
         print(f"{lead}{paint(vpad(step, sw), GROUP[g][3])}  {title}")
 
 
-UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell reviewer\n"
+UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell reviewer  R resolve conflicts\n"
            "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (push+approve+merge)\n"
            "^r refresh  ? layout  q quit")
 
@@ -1207,6 +1299,7 @@ def cmd_ui(cfg, args):
         "b": act("bingo"),
         "r": act("review"),
         "t": act("tell"),
+        "R": act("resolve"),
         "l": f"execute({me_} log {{1}} 2>&1 | less -R -+F)",
         "o": f"execute({me_} open {{1}}; {pause})" if os.environ.get("SSH_CONNECTION")
         else f"execute-silent({me_} open {{1}})",
@@ -1261,7 +1354,7 @@ def ls_wide(args):
         if done:
             res = json.loads(done["result"])
             verdict = VERDICT_SHORT.get(res["verdict"], res["verdict"])
-            fixes = str(len(patches_of(done))) if done["acted"] != "pushed" else "pushed"
+            fixes = str(pending_fixes(done)) if done["acted"] != "pushed" else "pushed"
             theirs = str(sum(f["owner"] == "author" for f in res["findings"]))
         you = MY_REVIEW_SHORT.get(p["my_review"], "")
         if you and p["my_review_sha"] and p["my_review_sha"] != p["head_sha"]:
@@ -1331,7 +1424,8 @@ def cmd_show(cfg, args):
         return
     out = Path(r["dir"]) / "out"
     res = json.loads(r["result"])
-    pt = patches_of(r)
+    pt, bundle = patches_of(r), bundle_of(r)
+    nfix = res["fix_commits"] if bundle else len(pt)
     if args.comment:
         text = res["author_comment"] or "*(no author comment)*"
     else:
@@ -1339,16 +1433,23 @@ def cmd_show(cfg, args):
             f"**PR #{args.pr}** @ `{r['sha'][:8]}` · verdict **{res['verdict']}**"
             + (f" ({r['acted']})" if r["acted"] else ""),
             "",
-            *(["> **You:** " + "\n> ".join(r["note"].splitlines()), ""] if r["note"] else []),
+            *(["> **You:** resolve the conflicts with main", ""] if r["kind"] == "resolve" and not r["note"] else []),
+            *(["> **You:** " + ("resolve the conflicts with main: " if r["kind"] == "resolve" else "")
+               + "\n> ".join(r["note"].splitlines()), ""] if r["note"] else []),
             res["summary"],
             "",
         ]
         for f in res["findings"]:
             head.append(f"- **{f['severity']}** · {f['owner']}{' · fixed' if f['fixed'] else ''}: "
                         f"{f['title']} (`{f['where']}`)")
-        head += ["", f"**{plural(len(pt), 'fix commit')}**: `{out / 'patches'}`" if pt else "No fix commits.", "", "---", ""]
+        where = out / ("fixes.bundle" if bundle else "patches")
+        head += ["", f"**{plural(nfix, 'fix commit')}**: `{where}`" if nfix else "No fix commits.", "", "---", ""]
         text = "\n".join(head) + ((out / "REVIEW.md").read_text() if (out / "REVIEW.md").exists() else "*(no REVIEW.md)*")
-    if args.patches:
+    if args.patches and bundle:
+        tip = fetch_bundle(cfg, args.pr, r)
+        log_p = run("git", "-C", cfg["checkout"], "log", "-p", "--cc", "--reverse", *fix_range(r, tip))
+        text += f"\n\n````diff\n{log_p}\n````"
+    elif args.patches:
         text += "\n\n" + "\n".join(f"````diff\n{p.read_text()}\n````" for p in pt)
     if not sys.stdout.isatty() and not args.color:  # piped: the markdown itself
         print(text)
@@ -1373,8 +1474,8 @@ def cmd_push(cfg, args):
     con = db()
     n = args.pr
     r = require_done(con, n)
-    patches = patches_of(r)
-    if not patches or r["acted"] == "pushed":
+    patches, bundle = patches_of(r), bundle_of(r)
+    if not pending_fixes(r):
         raise Fail(f"#{n}: no unpushed fix commits")
     co = cfg["checkout"]
     with step(f"Checking #{n} on GitHub"):
@@ -1398,15 +1499,18 @@ def cmd_push(cfg, args):
     # the reviewed head, removed afterwards. No branch, no .env, no dev stack, no tests.
     wt = Path(tempfile.mkdtemp(prefix=f"prq-push-{n}-"))
     try:
-        with step(f"Applying {plural(len(patches), 'fix commit')}"):
-            run("git", "-C", co, "worktree", "add", "-q", "--detach", wt, r["sha"])
-            p = subprocess.run(["git", "-C", wt, "am", "-q", "--3way", *patches], capture_output=True, text=True)
-            if p.returncode != 0:
-                raise Fail(f"patches didn't apply\n{p.stderr.strip()}")
-        subprocess.run(["git", "-C", wt, "--no-pager", "log", "--stat", f"{r['sha']}..HEAD"])
+        with step(f"Applying {plural(pending_fixes(r), 'fix commit')}"):
+            if bundle:  # a resolution: the commits (with the merge) as made, fast-forwarding the head
+                run("git", "-C", co, "worktree", "add", "-q", "--detach", wt, fetch_bundle(cfg, n, r))
+            else:
+                run("git", "-C", co, "worktree", "add", "-q", "--detach", wt, r["sha"])
+                p = subprocess.run(["git", "-C", wt, "am", "-q", "--3way", *patches], capture_output=True, text=True)
+                if p.returncode != 0:
+                    raise Fail(f"patches didn't apply\n{p.stderr.strip()}")
+        subprocess.run(["git", "-C", wt, "--no-pager", "log", "--stat", *fix_range(r)])
         new = run("git", "-C", wt, "rev-parse", "HEAD")
-        subjects = run("git", "-C", wt, "log", "--format=- %s (%h)", f"{r['sha']}..HEAD")
-        if not confirm(f"\nPush {len(patches)} commit(s) to {owner}:{ref} (PR #{n})?", args.yes):
+        subjects = run("git", "-C", wt, "log", "--format=- %s (%h)", *fix_range(r))
+        if not confirm(f"\nPush {plural(pending_fixes(r), 'commit')} to {owner}:{ref} (PR #{n})?", args.yes):
             print("Not pushed.")
             return
         with step(f"Pushing {new[:8]} to {owner}:{ref}"):
@@ -1461,7 +1565,7 @@ def cmd_approve(cfg, args):
     if live != r["sha"]:
         raise Fail(f"#{args.pr} head is {live[:8]}, the review covers {r['sha'][:8]}")
     if args.merge:
-        refuse_unmergeable(cfg, args.pr, pv)
+        refuse_unmergeable(cfg, args.pr, pv, just_pushed=getattr(args, "just_pushed", False))
     p = con.execute("SELECT my_review, my_review_sha FROM prs WHERE number=?", (args.pr,)).fetchone()
     approved = p["my_review"] == "APPROVED" and p["my_review_sha"] == live
     if approved and not args.merge:
@@ -1481,12 +1585,14 @@ def cmd_approve(cfg, args):
         print(detail)
 
 
-def refuse_unmergeable(cfg, n: int, pv: dict):
-    """Fail before approving or pushing anything for a merge that can't happen."""
+def refuse_unmergeable(cfg, n: int, pv: dict, resolving=False, just_pushed=False):
+    """Fail before approving or pushing anything for a merge that can't happen. `resolving`: the
+    push about to happen resolves the conflict; `just_pushed`: GitHub's verdict predates our push."""
     if any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
         raise Fail(f"#{n} is labelled {cfg['hold_label']}; remove the label to merge it")
-    if pv["mergeable"] == "CONFLICTING":  # UNKNOWN (still computing) is let through; the merge itself re-checks
-        raise Fail(f"#{n} conflicts with {pv['baseRefName']}; the author needs to rebase or merge {pv['baseRefName']}")
+    # UNKNOWN (still computing) is let through; the merge itself re-checks.
+    if pv["mergeable"] == "CONFLICTING" and not (resolving or just_pushed):
+        raise Fail(f"#{n} conflicts with {pv['baseRefName']}; `R` resolves it (`prq resolve {n}`)")
 
 
 def cmd_bingo(cfg, args):
@@ -1494,21 +1600,26 @@ def cmd_bingo(cfg, args):
     con = db()
     n = args.pr
     r = require_done(con, n)
-    patches = [] if r["acted"] == "pushed" else patches_of(r)
+    bundle = None if r["acted"] == "pushed" else bundle_of(r)
+    patches = [] if r["acted"] == "pushed" or bundle else patches_of(r)
     # Refuse up front what approve --merge would refuse, so nothing gets pushed for a merge that can't happen.
     with step(f"Checking #{n} on GitHub"):
         pv = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,labels,mergeable,baseRefName")
     if pv["headRefOid"] != r["sha"]:
         raise Fail(f"#{n} moved to {pv['headRefOid'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
-    refuse_unmergeable(cfg, n, pv)
+    refuse_unmergeable(cfg, n, pv, resolving=bool(bundle))
+    if bundle:
+        for s in run("git", "-C", cfg["checkout"], "log", "--reverse", "--format=%s", *fix_range(r, fetch_bundle(cfg, n, r))).splitlines():
+            print(f"  - {s}")
     for p in patches:
         # format-patch folds long subjects onto indented continuation lines.
         m = re.search(r"^Subject: (?:\[PATCH[^\]]*\] )?(.*(?:\n[ \t].*)*)", Path(p).read_text(), re.M)
         print(f"  - {' '.join(m[1].split()) if m else Path(p).name}")
-    what = f"Push {plural(len(patches), 'fix commit')}, approve" if patches else "Approve"
+    nfix = pending_fixes(r)
+    what = f"Push {plural(nfix, 'fix commit')}, approve" if nfix else "Approve"
     if not confirm(f"{what} and merge #{n}?", args.yes):
         return
-    if patches:
+    if nfix:
         cmd_push(cfg, argparse.Namespace(pr=n, yes=True))
         new = require_done(con, n)["sha"]
         # GitHub's PR head lags a push by a few seconds; approving before it catches up would approve the old head.
@@ -1519,7 +1630,7 @@ def cmd_bingo(cfg, args):
                 time.sleep(2)
             else:
                 raise Fail(f"#{n}: GitHub still shows the old head after 60s; `prq approve {n} --merge` finishes")
-    cmd_approve(cfg, argparse.Namespace(pr=n, merge=True, yes=True))
+    cmd_approve(cfg, argparse.Namespace(pr=n, merge=True, yes=True, just_pushed=bool(nfix)))
 
 
 CHECK_FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -1693,6 +1804,9 @@ def main():
     s.add_argument("pr", type=int)
     s.add_argument("message", nargs="*", help="what to tell it (prompted for when omitted)")
     s.add_argument("-e", "--edit", action="store_true", help="write the message in $EDITOR")
+    s = sub.add_parser("resolve", help="have the reviewer merge main into the PR and resolve the conflicts")
+    s.add_argument("pr", type=int)
+    s.add_argument("message", nargs="*", help="optional extra instructions (e.g. 'keep main's version of the query')")
     s = sub.add_parser("push", help="apply the fix commits on the reviewed head and push them to the contributor's branch")
     s.add_argument("pr", type=int)
     s.add_argument("-y", "--yes", action="store_true")

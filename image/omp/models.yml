@@ -1,0 +1,10 @@
+# The sandbox's only model provider: the host's omp auth-gateway, reached
+# through the prq-relay container. The built-in `anthropic` provider is
+# re-pointed at it with the pi-native transport; PRQ_GATEWAY_TOKEN is a
+# client token the gateway scopes to the review model and account. No
+# provider credential enters the sandbox.
+providers:
+  anthropic:
+    baseUrl: http://gateway:4777
+    apiKey: PRQ_GATEWAY_TOKEN
+    transport: pi-native

@@ -1,0 +1,1526 @@
+#!/usr/bin/python3
+"""prq: an AI review queue for outside contributors' pull requests.
+
+`prq poll` (run by a systemd timer) lists the repo's open PRs, picks the
+ones by outside contributors, and reviews every new head SHA with omp in a
+sandbox: a container on an internal docker network whose only way out is a
+relay to the host's omp auth-gateway (scoped to one model). The reviewer
+writes REVIEW.md, fix commits as patches, and a draft comment for the
+author. Nothing reaches GitHub until you run `prq push`, `prq send`,
+`prq approve` or `prq merge`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SRC = Path(__file__).resolve().parent
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "prq"
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "prq"
+OMP_BIN = HOME / ".bun/bin/omp"
+RELAY = "prq-relay"
+IMAGE_REPO = "prq-wp1"
+
+DEFAULTS = {
+    "repo": "openzim/wp1",
+    "checkout": "~/code/starred/wp1",
+    "model": "anthropic/claude-opus-5-5",
+    "thinking": "high",
+    "concurrency": 2,
+    "max_minutes": 60,
+    "max_attempts": 2,
+    "skip_drafts": True,
+    "ignore_authors": [],
+    "gateway": "172.17.0.1:4777",
+    "memory": "8g",
+    "cpus": "4",
+    "keep_checkout": False,
+    "notify": True,
+    # PRs with this GitHub label are listed under ON HOLD and `prq approve --merge` refuses them.
+    "hold_label": "on-hold",
+}
+
+VERDICT_SHORT = {
+    "approve": "approve",
+    "approve_with_fixes": "fixes-ready",
+    "request_changes": "changes",
+    "close": "close",
+}
+
+git_lock = threading.Lock()
+
+
+# --- plumbing -------------------------------------------------------------
+
+
+class Fail(Exception):
+    pass
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    path = CONFIG_DIR / "config.toml"
+    if path.exists():
+        cfg.update(tomllib.loads(path.read_text()))
+    cfg["checkout"] = Path(os.path.expanduser(cfg["checkout"]))
+    return cfg
+
+
+def run(*args, cwd=None, check=True, input=None, env=None, timeout=None, stdout=None, stderr=None) -> str:
+    """Run a command; return stdout (stripped) when captured. stdin is never the
+    terminal: with output captured, an interactive prompt would wait invisibly
+    behind a spinner forever."""
+    capture = stdout is None
+    p = subprocess.run(
+        [str(a) for a in args],
+        cwd=cwd,
+        input=input,
+        stdin=subprocess.DEVNULL if input is None else None,
+        env=env,
+        timeout=timeout,
+        text=True,
+        stdout=subprocess.PIPE if capture else stdout,
+        stderr=subprocess.PIPE if stderr is None else stderr,
+    )
+    if check and p.returncode != 0:
+        err = (p.stderr or "").strip() if stderr is None else ""
+        raise Fail(f"{shlex.join(str(a) for a in args)} exited {p.returncode}: {err[-2000:]}")
+    return (p.stdout or "").strip() if capture else ""
+
+
+def gh_json(*args):
+    return json.loads(run("gh", *args))
+
+
+def db() -> sqlite3.Connection:
+    STATE.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(STATE / "prq.db", timeout=60, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS prs(
+            number INTEGER PRIMARY KEY, author TEXT, title TEXT, url TEXT,
+            head_owner TEXT, head_repo TEXT, head_ref TEXT, head_sha TEXT,
+            base_ref TEXT, draft INT, eligible INT, open INT, updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS runs(
+            id INTEGER PRIMARY KEY, pr INT, sha TEXT, prev_sha TEXT, base_sha TEXT,
+            status TEXT, created REAL, started REAL, finished REAL, dir TEXT,
+            verdict TEXT, summary TEXT, result TEXT, error TEXT, acted TEXT);
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT, t REAL);
+        """
+    )
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(prs)")}
+    # INTEGER matters for held: a TEXT column would store 0 as the truthy string "0".
+    for col, typ in (("my_review", "TEXT"), ("my_review_sha", "TEXT"), ("my_review_key", "TEXT"), ("held", "INTEGER")):
+        if col not in cols:
+            con.execute(f"ALTER TABLE prs ADD COLUMN {col} {typ}")
+    if "phase" not in {r["name"] for r in con.execute("PRAGMA table_info(runs)")}:
+        con.execute("ALTER TABLE runs ADD COLUMN phase TEXT")
+    return con
+
+
+def notify(cfg, title: str, body: str, urgency="normal"):
+    if cfg["notify"] and shutil.which("notify-send"):
+        run("notify-send", "-a", "prq", "-u", urgency, title, body, check=False)
+
+
+def log(msg: str):
+    with _term:
+        if _status_line.is_set():
+            sys.stderr.write("\r\033[K")
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# --- progress -------------------------------------------------------------
+
+ANSI = re.compile(r"\033\[[0-9;]*m")
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+# Review phases in order, with the label shown for each.
+PHASES = [("inputs", "PR data"), ("deps", "dependencies"), ("services", "test DB"), ("review", "review")]
+_term = threading.Lock()  # serialises log lines and live status redraws
+_status_line = threading.Event()  # set while a live status line owns the bottom of the terminal
+
+
+def vlen(s: str) -> int:
+    return len(ANSI.sub("", s))
+
+
+def vpad(s: str, width: int) -> str:
+    return s + " " * max(width - vlen(s), 0)
+
+
+def fmt_dur(s: float) -> str:
+    s = int(max(s, 0))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{s % 3600 // 60:02d}m"
+
+
+def bar(frac: float, width: int = 10) -> str:
+    """Eighth-block bar; the unfilled part is dim (strip ANSI for plain output)."""
+    cells = max(0.0, min(frac, 1.0)) * width
+    full = int(cells)
+    filled = "█" * full + (" ▏▎▍▌▋▊▉"[int((cells - full) * 8)].strip() if full < width else "")
+    return f"{filled}\033[2m{'░' * (width - len(filled))}\033[22m"
+
+
+def typical(con) -> float:
+    """Median wall time of recent reviews: the yardstick for running bars and ETAs."""
+    ds = sorted(r[0] for r in con.execute(
+        "SELECT finished-started FROM runs WHERE status='done' AND finished>started+30 ORDER BY id DESC LIMIT 20"))
+    return ds[len(ds) // 2] if ds else 180.0
+
+
+def agent_steps(rundir) -> list[tuple[str, str]]:
+    """(local time, 'tool: detail') per tool call so far, from the reviewer's session log."""
+    files = sorted((Path(rundir) / "out/session").glob("*.jsonl")) if rundir else []
+    steps = []
+    for f in files[-1:]:
+        with open(f, errors="replace") as fh:
+            for line in fh:
+                if '"toolCall"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except ValueError:  # the line being written
+                    continue
+                msg = e.get("message") or {}
+                if msg.get("role") != "assistant":
+                    continue
+                ts = e.get("timestamp", "")
+                with contextlib.suppress(ValueError):
+                    ts = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+                for c in msg.get("content") or []:
+                    if c.get("type") != "toolCall":
+                        continue
+                    a = c.get("arguments") or {}
+                    detail = next((a[k] for k in ("command", "path", "pattern", "query") if a.get(k)), "")
+                    detail = " ".join(str(detail).split())
+                    for prefix in ("cd /work; ", "cd /work && "):
+                        detail = detail.removeprefix(prefix)
+                    steps.append((ts, f"{c.get('name', '?')}: {detail}"))
+    return steps
+
+
+def run_progress(con, r) -> dict:
+    if r["status"] == "queued":
+        ahead = con.execute("SELECT count(*) FROM runs WHERE status='queued' AND id<?", (r["id"],)).fetchone()[0]
+        return {"queued": True, "ahead": ahead}
+    typ = typical(con)
+    elapsed = time.time() - (r["started"] or time.time())
+    phase = r["phase"] or "inputs"
+    steps = agent_steps(r["dir"]) if phase == "review" else []
+    return {"queued": False, "elapsed": elapsed, "typical": typ, "frac": min(elapsed / typ, 0.99),
+            "phase": phase, "steps": steps}
+
+
+def live_step(con, r, what: str) -> str:
+    """One-line progress for a queued or running review (list rows, status lines)."""
+    pg = run_progress(con, r)
+    if pg["queued"]:
+        return f"{what} queued" + (f", {pg['ahead']} ahead" if pg["ahead"] else ", next")
+    label = dict(PHASES)[pg["phase"]]
+    if pg["phase"] == "review":
+        label = f"{len(pg['steps'])} steps"
+    return f"{bar(pg['frac'])} {fmt_dur(pg['elapsed'])} {label}"
+
+
+def live_block(con, r, prev) -> str:
+    """Multi-line progress for the preview / `prq show` of a PR under review."""
+    what = "Re-reviewing" if prev else "Reviewing"
+    pg = run_progress(con, r)
+    if pg["queued"]:
+        return f"◌ {what} #{r['pr']} @ {r['sha'][:8]}: queued" + (f", {pg['ahead']} ahead\n" if pg["ahead"] else ", next\n")
+    left = pg["typical"] - pg["elapsed"]
+    eta = f"~{fmt_dur(left)} left" if left > 0 else f"{fmt_dur(-left)} over the usual {fmt_dur(pg['typical'])}"
+    out = [f"● {what} #{r['pr']} @ {r['sha'][:8]}  {bar(pg['frac'], 24)}  {fmt_dur(pg['elapsed'])}, {eta}", ""]
+    at = [k for k, _ in PHASES].index(pg["phase"])
+    marks = []
+    for i, (_, label) in enumerate(PHASES):
+        if i < at:
+            marks.append(f"\033[32m✓\033[0m {label}")
+        elif i == at:
+            marks.append(f"\033[33m●\033[0m {label}" + (f" ({len(pg['steps'])} steps)" if label == "review" else ""))
+        else:
+            marks.append(f"\033[2m○ {label}\033[22m")
+    out.append("  " + "   ".join(marks))
+    if pg["steps"]:
+        out += ["", "\033[1mLatest steps\033[22m"]
+        width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or shutil.get_terminal_size().columns) - 13
+        out += [f"  \033[2m{ts}\033[22m  {d if len(d) <= width else d[: width - 1] + '…'}" for ts, d in pg["steps"][-15:]]
+    return "\n".join(out) + "\n"
+
+
+def batch_progress(con, cfg) -> str:
+    """'reviews ███░░ 4/11 · 2 running · 5 queued · ~8m left' for the current batch, or ''."""
+    active = con.execute("SELECT * FROM runs WHERE status IN ('queued','running')").fetchall()
+    if not active:
+        return ""
+    now, typ = time.time(), typical(con)
+    t0 = min(r["created"] for r in active)
+    # finished-started>1 skips the bookkeeping rows `prq push` inserts.
+    finished = con.execute("SELECT count(*) FROM runs WHERE status IN ('done','failed') AND finished>=? "
+                           "AND finished-started>1", (t0,)).fetchone()[0]
+    running = [r for r in active if r["status"] == "running" and r["started"]]
+    queued = len(active) - len(running)
+    total = finished + len(active)
+    frac = (finished + sum(min((now - r["started"]) / typ, 0.99) for r in running)) / total
+    # Work left spread over the lanes in use, but never less than the longest running review.
+    rem = [max(typ - (now - r["started"]), 20) for r in running]
+    lanes = max(min(cfg["concurrency"], len(active)), 1)
+    left = max((sum(rem) + queued * typ) / lanes, max(rem, default=0))
+    return (f"reviews {bar(frac, 16)} {finished}/{total} · {len(running)} running · {queued} queued"
+            f" · ~{fmt_dur(left)} left")
+
+
+@contextlib.contextmanager
+def step(label: str):
+    """Spinner + elapsed time on stderr while a block runs; ✓/✗ when it ends (just the ✓ line off a TTY)."""
+    if not sys.stderr.isatty():
+        t0 = time.time()
+        yield
+        print(f"✓ {label} ({fmt_dur(time.time() - t0)})", file=sys.stderr)
+        return
+    t0, stop = time.time(), threading.Event()
+
+    def spin():
+        i = 0
+        while not stop.wait(0.1):
+            sys.stderr.write(f"\r\033[K\033[36m{SPIN[i % len(SPIN)]}\033[0m {label} \033[2m{fmt_dur(time.time() - t0)}\033[0m")
+            sys.stderr.flush()
+            i += 1
+
+    th = threading.Thread(target=spin, daemon=True)
+    th.start()
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        stop.set()
+        th.join()
+        mark = "\033[32m✓\033[0m" if ok else "\033[31m✗\033[0m"
+        sys.stderr.write(f"\r\033[K{mark} {label} \033[2m({fmt_dur(time.time() - t0)})\033[0m\n")
+        sys.stderr.flush()
+
+
+@contextlib.contextmanager
+def status_line(render):
+    """Keep `render()` redrawn on the last terminal line (log() prints above it). Off a TTY: no-op."""
+    if not sys.stderr.isatty():
+        yield
+        return
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(0.5):
+            with _term:
+                with contextlib.suppress(Exception):
+                    line = render()
+                    cols = shutil.get_terminal_size().columns
+                    if vlen(line) > cols - 1:
+                        line = ANSI.sub("", line)[: cols - 2] + "…"
+                    sys.stderr.write(f"\r\033[K{line}")
+                    sys.stderr.flush()
+
+    _status_line.set()
+    th = threading.Thread(target=loop, daemon=True)
+    th.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        th.join()
+        _status_line.clear()
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+
+# --- GitHub ---------------------------------------------------------------
+
+
+PR_FIELDS = (
+    "number,title,author,isDraft,headRefName,headRefOid,headRepositoryOwner,headRepository,"
+    "baseRefName,url,updatedAt,latestReviews,labels"
+)
+
+
+def me(con) -> str:
+    row = con.execute("SELECT v FROM meta WHERE k='me'").fetchone()
+    if row:
+        return row["v"]
+    login = run("gh", "api", "user", "--jq", ".login")
+    con.execute("INSERT OR REPLACE INTO meta VALUES('me', ?, ?)", (login, time.time()))
+    return login
+
+
+def sync_my_review(cfg, con, n: int):
+    """Store my standing review on #n: the latest approve/request-changes/dismissed
+    (a later plain comment doesn't lift it), else a comment, and the commit it was on."""
+    login = me(con)
+    reviews = json.loads(run(
+        "gh", "api", f"repos/{cfg['repo']}/pulls/{n}/reviews", "--paginate", "--slurp",
+    ))
+    mine = [r for page in reviews for r in page if (r.get("user") or {}).get("login") == login]
+    decisive = [r for r in mine if r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")]
+    pick = (decisive or [r for r in mine if r["state"] == "COMMENTED"] or [None])[-1]
+    con.execute(
+        "UPDATE prs SET my_review=?, my_review_sha=? WHERE number=?",
+        (pick and pick["state"], pick and pick["commit_id"], n),
+    )
+
+
+def maintainers(cfg, con) -> set[str]:
+    row = con.execute("SELECT v, t FROM meta WHERE k='maintainers'").fetchone()
+    if row and time.time() - row["t"] < 86400:
+        return set(json.loads(row["v"]))
+    logins = run("gh", "api", f"repos/{cfg['repo']}/collaborators", "--paginate", "--jq", ".[].login").split()
+    logins.append(me(con))
+    con.execute("INSERT OR REPLACE INTO meta VALUES('maintainers', ?, ?)", (json.dumps(sorted(set(logins))), time.time()))
+    return set(logins)
+
+
+def sync_prs(cfg, con) -> list[sqlite3.Row]:
+    prs = gh_json("pr", "list", "-R", cfg["repo"], "--state", "open", "--limit", "300", "--json", PR_FIELDS)
+    staff = maintainers(cfg, con) | set(cfg["ignore_authors"])
+    seen = []
+    for p in prs:
+        author = p["author"]["login"]
+        eligible = not p["author"].get("is_bot") and author not in staff and not (cfg["skip_drafts"] and p["isDraft"])
+        con.execute(
+            """INSERT INTO prs(number, author, title, url, head_owner, head_repo, head_ref, head_sha,
+                   base_ref, draft, eligible, open, updated_at, held) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+               ON CONFLICT(number) DO UPDATE SET author=excluded.author, title=excluded.title,
+               url=excluded.url, head_owner=excluded.head_owner, head_repo=excluded.head_repo,
+               head_ref=excluded.head_ref, head_sha=excluded.head_sha, base_ref=excluded.base_ref,
+               draft=excluded.draft, eligible=excluded.eligible, open=1, updated_at=excluded.updated_at,
+               held=excluded.held""",
+            (
+                p["number"], author, p["title"], p["url"],
+                (p.get("headRepositoryOwner") or {}).get("login"), (p.get("headRepository") or {}).get("name"),
+                p["headRefName"], p["headRefOid"], p["baseRefName"], int(p["isDraft"]), int(eligible), p["updatedAt"],
+                int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or [])),
+            ),
+        )
+        seen.append(p["number"])
+        # latestReviews has no commit ids; fetch my reviews only when they changed.
+        key = json.dumps(sorted(
+            (r["state"], r["submittedAt"]) for r in p.get("latestReviews") or []
+            if (r.get("author") or {}).get("login") == me(con)
+        ))
+        old = con.execute("SELECT my_review_key FROM prs WHERE number=?", (p["number"],)).fetchone()
+        if old["my_review_key"] != key:
+            if key == "[]":
+                con.execute("UPDATE prs SET my_review=NULL, my_review_sha=NULL WHERE number=?", (p["number"],))
+            else:
+                sync_my_review(cfg, con, p["number"])
+            con.execute("UPDATE prs SET my_review_key=? WHERE number=?", (key, p["number"]))
+    marks = ",".join("?" * len(seen)) or "NULL"
+    con.execute(f"UPDATE prs SET open=0 WHERE number NOT IN ({marks})", seen)
+    con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr NOT IN ({marks})", seen)
+    check_merge_queue(cfg, con)
+    con.execute("INSERT OR REPLACE INTO meta VALUES('synced', '', ?)", (time.time(),))
+    return con.execute("SELECT * FROM prs WHERE open=1 AND eligible=1 ORDER BY number").fetchall()
+
+
+def check_merge_queue(cfg, con):
+    """Flag PRs prq put in the merge queue that left it without merging (CI failed on
+    the merge group, a conflict, or someone removed them)."""
+    owner, name = cfg["repo"].split("/")
+    for p in con.execute("SELECT number FROM prs WHERE open=1").fetchall():
+        done = latest_done(con, p["number"])
+        if not done or done["acted"] != "merge-queued":
+            continue
+        pr = gh_json(
+            "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={p['number']}", "-f",
+            "query=query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)"
+            "{pullRequest(number:$n){state isInMergeQueue}}}",
+        )["data"]["repository"]["pullRequest"]
+        # Merged/closed between `pr list` and here: the next sync drops it from the list.
+        if pr["state"] == "OPEN" and not pr["isInMergeQueue"]:
+            con.execute("UPDATE runs SET acted='dequeued' WHERE id=?", (done["id"],))
+            log(f"#{p['number']}: dropped from the merge queue")
+            notify(cfg, f"PR #{p['number']}: dropped from merge queue", "Check the merge group CI; `m` re-queues it.", "critical")
+
+
+# --- queue ----------------------------------------------------------------
+
+
+def latest_done(con, pr: int, exclude_sha: str | None = None):
+    q = "SELECT * FROM runs WHERE pr=? AND status='done'"
+    args: list = [pr]
+    if exclude_sha:
+        q += " AND sha<>?"
+        args.append(exclude_sha)
+    return con.execute(q + " ORDER BY id DESC LIMIT 1", args).fetchone()
+
+
+def enqueue(cfg, con, pr: int, sha: str, force=False) -> bool:
+    rows = con.execute("SELECT status FROM runs WHERE pr=? AND sha=?", (pr, sha)).fetchall()
+    statuses = [r["status"] for r in rows]
+    if any(s in ("queued", "running") for s in statuses):
+        return False
+    if not force and ("done" in statuses or statuses.count("failed") >= cfg["max_attempts"]):
+        return False
+    con.execute("UPDATE runs SET status='superseded' WHERE pr=? AND status='queued'", (pr,))
+    con.execute("INSERT INTO runs(pr, sha, status, created) VALUES(?,?,'queued',?)", (pr, sha, time.time()))
+    return True
+
+
+# --- sandbox --------------------------------------------------------------
+
+
+def docker_rm(*names):
+    if names:
+        run("docker", "rm", "-f", *names, check=False)
+
+
+def cleanup_orphans():
+    """Remove sandbox leftovers from a poller that died mid-review."""
+    names = run("docker", "ps", "-a", "--filter", "name=^prq-[0-9]", "--format", "{{.Names}}", check=False).split()
+    docker_rm(*names)
+    for net in run("docker", "network", "ls", "--filter", "name=^prq-[0-9]", "--format", "{{.Name}}", check=False).split():
+        run("docker", "network", "disconnect", "-f", net, RELAY, check=False)
+        run("docker", "network", "rm", net, check=False)
+    imgs = run("docker", "images", "prq-run", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
+    if imgs:
+        run("docker", "rmi", "-f", *imgs, check=False)
+
+
+def ensure_relay(cfg):
+    state = run("docker", "inspect", "-f", "{{.State.Running}}", RELAY, check=False)
+    if state == "true":
+        return
+    docker_rm(RELAY)
+    run(
+        "docker", "run", "-d", "--name", RELAY, "--restart", "unless-stopped", "--network", "bridge",
+        "alpine/socat", "TCP-LISTEN:4777,fork,reuseaddr", f"TCP:{cfg['gateway']}",
+    )
+
+
+def gateway_ok(cfg) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{cfg['gateway']}/healthz", timeout=5) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def image_tag(cfg) -> tuple[str, Path]:
+    """Assemble the build context from main's dependency files; tag by its hash."""
+    co = cfg["checkout"]
+    ctx = Path(tempfile.mkdtemp(prefix="prq-ctx-"))
+    shutil.copy(SRC / "image/Dockerfile", ctx)
+    shutil.copy(SRC / "image/prep.sh", ctx)
+    deps = ctx / "deps"
+    (deps / "frontend").mkdir(parents=True)
+    with git_lock:
+        run("git", "-C", co, "fetch", "-q", "origin", "main")
+        for f in ("Pipfile", "Pipfile.lock", ".pre-commit-config.yaml"):
+            (deps / f).write_text(run("git", "-C", co, "show", f"origin/main:{f}") + "\n")
+        for f in ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"):
+            (deps / "frontend" / f).write_text(run("git", "-C", co, "show", f"origin/main:wp1-frontend/{f}") + "\n")
+    h = hashlib.sha256()
+    for p in sorted(ctx.rglob("*")):
+        if p.is_file():
+            h.update(str(p.relative_to(ctx)).encode())
+            h.update(p.read_bytes())
+    return f"{IMAGE_REPO}:{h.hexdigest()[:12]}", ctx
+
+
+def ensure_image(cfg, force=False) -> str:
+    tag, ctx = image_tag(cfg)
+    try:
+        if not force and subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode == 0:
+            return tag
+        pkg = json.loads((ctx / "deps/frontend/package.json").read_text())
+        pnpm = pkg.get("packageManager", "pnpm@latest").split("@", 1)[1].split("+")[0]
+        log(f"building {tag} (log: {STATE / 'image-build.log'})")
+        STATE.mkdir(parents=True, exist_ok=True)
+        t0, done, total, current = time.time(), 0, 0, ""
+
+        def render():
+            frac = done / total if total else 0
+            return f"\033[36mimage\033[0m {bar(frac, 20)} {done}/{total or '?'} {fmt_dur(time.time() - t0)}  \033[2m{current}\033[0m"
+
+        with open(STATE / "image-build.log", "w") as f, status_line(render):
+            p = subprocess.Popen(
+                ["docker", "build", "--progress=plain", "-t", tag,
+                 "--build-arg", f"UID={os.getuid()}", "--build-arg", f"GID={os.getgid()}",
+                 "--build-arg", f"PNPM_VERSION={pnpm}", str(ctx)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            for line in p.stdout:
+                f.write(line)
+                # "#11 [ 7/13] RUN ...": step 7 starting means 6 are done.
+                if m := re.match(r"#\d+ \[\s*(\d+)/(\d+)\] (.*)", line):
+                    done, total, current = max(done, int(m[1]) - 1), int(m[2]), m[3][:60]
+            if p.wait() != 0:
+                raise Fail(f"image build failed; see {STATE / 'image-build.log'}")
+        old = run("docker", "images", IMAGE_REPO, "--format", "{{.Repository}}:{{.Tag}}").split()
+        stale = [t for t in old if t != tag]
+        if stale:
+            run("docker", "rmi", *stale, check=False)
+        return tag
+    finally:
+        shutil.rmtree(ctx, ignore_errors=True)
+
+
+PROMPT = string.Template((SRC / "review-prompt.md").read_text())
+
+
+def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
+    """Host side, before any container touches the run dir: fetch, check out, gather context."""
+    co = cfg["checkout"]
+    n, sha = pr["number"], r["sha"]
+    with git_lock:
+        run("git", "-C", co, "fetch", "-q", "origin",
+            f"+refs/heads/{pr['base_ref']}:refs/remotes/origin/{pr['base_ref']}",
+            f"+refs/pull/{n}/head:refs/prq/pr/{n}")
+        if subprocess.run(["git", "-C", co, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode != 0:
+            raise Fail(f"head {sha} not fetchable; the PR has moved on")
+        # Keep reviewed heads reachable so later incremental reviews can diff against them.
+        run("git", "-C", co, "update-ref", f"refs/prq/reviewed/{n}/{sha}", sha)
+        base_sha = run("git", "-C", co, "rev-parse", f"origin/{pr['base_ref']}")
+
+    prev = latest_done(con, n, exclude_sha=sha)
+    prev_sha = prev["sha"] if prev else None
+    if prev_sha and subprocess.run(["git", "-C", co, "cat-file", "-e", f"{prev_sha}^{{commit}}"], capture_output=True).returncode != 0:
+        prev_sha = None
+
+    # A standalone repo borrowing main's objects read-only through alternates:
+    # the sandbox can't write to the real .git (hooks, config), and the host
+    # never runs git in this repo again once the sandbox has had it.
+    repo = rundir / "repo"
+    run("git", "init", "-q", repo)
+    (repo / ".git/objects/info/alternates").write_text(f"{co / '.git/objects'}\n")
+    g = ["git", "-C", repo, "-c", "core.hooksPath=/dev/null"]
+    run(*g, "update-ref", "refs/heads/main", base_sha)
+    run(*g, "update-ref", "refs/heads/pr", sha)
+    if prev_sha:
+        run(*g, "update-ref", "refs/heads/prev-review", prev_sha)
+    run(*g, "symbolic-ref", "HEAD", "refs/heads/pr")
+    run(*g, "reset", "-q", "--hard", env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+    run(*g, "config", "user.name", run("git", "-C", co, "config", "user.name"))
+    run(*g, "config", "user.email", run("git", "-C", co, "config", "user.email"))
+
+    inp = rundir / "in"
+    (inp / "issues").mkdir(parents=True)
+    view = gh_json(
+        "pr", "view", str(n), "-R", cfg["repo"], "--json",
+        "number,title,body,author,url,baseRefName,headRefName,headRefOid,commits,files,"
+        "closingIssuesReferences,comments,reviews,statusCheckRollup,mergeable,labels,createdAt,updatedAt",
+    )
+    (inp / "pr.json").write_text(json.dumps(view, indent=2))
+    refs = [i["number"] for i in view.get("closingIssuesReferences") or []]
+    refs += [int(m) for m in re.findall(r"#(\d+)", f"{view['title']}\n{view.get('body') or ''}")]
+    for m in list(dict.fromkeys(x for x in refs if x != n))[:6]:
+        try:
+            issue = gh_json("issue", "view", str(m), "-R", cfg["repo"], "--json", "number,title,body,state,comments,url")
+        except Fail:
+            continue
+        (inp / "issues" / f"{m}.json").write_text(json.dumps(issue, indent=2))
+
+    prev_block, prev_input = "", ""
+    if prev:
+        prev_dir = inp / "prev"
+        prev_dir.mkdir()
+        old = Path(prev["dir"]) / "out/REVIEW.md"
+        if old.exists():
+            shutil.copy(old, prev_dir / "REVIEW.md")
+        prev_input = "- `/in/prev/REVIEW.md`: your review of the previous head."
+        if prev_sha:
+            prev_block = (
+                f"- branch `prev-review` is {prev_sha}, the head you reviewed last time.\n\n"
+                "This is a re-review. Check each earlier finding against `git diff prev-review pr` "
+                "(fixed, still open, or made moot) and review everything that changed since. "
+                "REVIEW.md must still stand on its own.\n"
+            )
+        else:
+            prev_block = (
+                f"\nThis is a re-review, but the previously reviewed head {prev['sha']} is gone "
+                "(force-push). Check each earlier finding against the current code.\n"
+            )
+    prompt = PROMPT.substitute(
+        number=n, repo=cfg["repo"], title=pr["title"], author=pr["author"], sha=sha, base_sha=base_sha,
+        maintainer=run("git", "-C", co, "config", "user.name"), prev_block=prev_block, prev_input=prev_input,
+    )
+    (inp / "prompt.md").write_text(prompt)
+    con.execute("UPDATE runs SET prev_sha=?, base_sha=? WHERE id=?", (prev_sha, base_sha, r["id"]))
+    return {"prompt": prompt, "base_sha": base_sha}
+
+
+def review(cfg, image: str, run_id: int):
+    con = db()
+    r = con.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+    pr = con.execute("SELECT * FROM prs WHERE number=?", (r["pr"],)).fetchone()
+    n, sha = r["pr"], r["sha"]
+    name = f"prq-{n}-{sha[:8]}"
+    rundir = STATE / "runs" / str(n) / f"{sha[:12]}-{run_id}"
+    shutil.rmtree(rundir, ignore_errors=True)
+    (rundir / "out").mkdir(parents=True)
+    t_start = time.time()
+    con.execute("UPDATE runs SET status='running', started=?, dir=?, phase='inputs' WHERE id=?",
+                (t_start, str(rundir), run_id))
+
+    def phase(p: str):
+        con.execute("UPDATE runs SET phase=? WHERE id=?", (p, run_id))
+    objects = cfg["checkout"] / ".git/objects"
+    common = ["-v", f"{objects}:{objects}:ro", "-v", f"{rundir / 'repo'}:/work"]
+    runimg = f"prq-run:{name.removeprefix('prq-')}"
+    containers = [f"{name}-prep", f"{name}-rev", f"{name}-redis", f"{name}-db"]
+    log(f"#{n} {sha[:8]}: reviewing ({pr['title']})")
+    try:
+        ctx = prepare_inputs(cfg, con, r, pr, rundir)
+
+        # 1. Dependency prep: network on, no credentials.
+        phase("deps")
+        with open(rundir / "in/prep.log", "w") as f:
+            run("docker", "run", "--name", f"{name}-prep", "--network", "bridge", *common,
+                image, "bash", "/opt/prq/prep.sh", stdout=f, stderr=subprocess.STDOUT, timeout=1800)
+        run("docker", "commit", f"{name}-prep", runimg)
+        docker_rm(f"{name}-prep")
+
+        # 2. Offline network: test DB and Redis, plus the relay to the gateway.
+        phase("services")
+        run("docker", "network", "create", "--internal", name)
+        run("docker", "network", "connect", "--alias", "gateway", name, RELAY)
+        run("docker", "run", "-d", "--name", f"{name}-db", "--network", name,
+            "-e", "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1",
+            "-v", f"{SRC / 'image/db/test.cnf'}:/etc/mysql/conf.d/test.cnf:ro",
+            "-v", f"{SRC / 'image/db/01-databases.sql'}:/docker-entrypoint-initdb.d/01-databases.sql:ro",
+            "mariadb:10.4", "--port=6600")
+        run("docker", "run", "-d", "--name", f"{name}-redis", "--network", f"container:{name}-db",
+            "redis", "redis-server", "--port", "9777", "--save", "", "--appendonly", "no")
+        for _ in range(90):
+            if subprocess.run(["docker", "exec", f"{name}-db", "mysqladmin", "-h127.0.0.1", "-P6600", "-uroot", "ping"],
+                              capture_output=True).returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise Fail("test database didn't come up")
+
+        # 3. The reviewer, sharing the DB container's network namespace (localhost:6600/9777).
+        phase("review")
+        token = (CONFIG_DIR / "client.token").read_text().strip()
+        env = {**os.environ, "PRQ_GATEWAY_TOKEN": token}
+        model = cfg["model"]
+        with open(rundir / "omp.log", "w") as err:
+            proc = subprocess.run(
+                [
+                    "docker", "run", "--name", f"{name}-rev", "--network", f"container:{name}-db",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                    "--memory", cfg["memory"], "--cpus", str(cfg["cpus"]), "--pids-limit", "4096",
+                    "-e", "PRQ_GATEWAY_TOKEN", "-e", f"PI_SMOL_MODEL={model}", "-e", f"PI_SLOW_MODEL={model}",
+                    "-e", f"PI_PLAN_MODEL={model}",
+                    "-v", f"{OMP_BIN}:/usr/local/bin/omp:ro",
+                    "-v", f"{SRC / 'image/omp/models.yml'}:/home/prq/.omp/agent/models.yml:ro",
+                    "-v", f"{SRC / 'review-schema.json'}:/opt/prq/schema.json:ro",
+                    "-v", f"{rundir / 'in'}:/in:ro", "-v", f"{rundir / 'out'}:/out", *common,
+                    runimg, "omp", "-p", "--model", model, "--thinking", cfg["thinking"],
+                    "--approval-mode", "yolo", "--no-title", "--max-time", f"{cfg['max_minutes']}m",
+                    "--session-dir", "/out/session", "--output-schema", "/opt/prq/schema.json",
+                    ctx["prompt"],
+                ],
+                env=env, text=True, stdout=subprocess.PIPE, stderr=err,
+                timeout=(cfg["max_minutes"] + 15) * 60,
+            )
+        (rundir / "out/result.raw").write_text(proc.stdout)
+        if proc.returncode != 0:
+            raise Fail(f"omp exited {proc.returncode}; see {rundir / 'omp.log'}")
+        result = parse_result(proc.stdout)
+        (rundir / "out/result.json").write_text(json.dumps(result, indent=2))
+        con.execute(
+            "UPDATE runs SET status='done', finished=?, verdict=?, summary=?, result=? WHERE id=?",
+            (time.time(), result["verdict"], result["summary"], json.dumps(result), run_id),
+        )
+        mine = sum(f["owner"] == "me" for f in result["findings"])
+        theirs = len(result["findings"]) - mine
+        patches = len(list((rundir / "out/patches").glob("*.patch")))
+        log(f"#{n} {sha[:8]}: {result['verdict']} ({patches} fix commits, {theirs} for the author)"
+            f" in {fmt_dur(time.time() - t_start)}")
+        if b := batch_progress(con, cfg):
+            log(ANSI.sub("", b))
+        notify(
+            cfg, f"PR #{n}: {VERDICT_SHORT.get(result['verdict'], result['verdict'])}",
+            f"{pr['title']}\n{patches} fix commit(s) ready, {theirs} finding(s) for the author\n\n{result['summary']}",
+        )
+    except Exception as e:  # noqa: BLE001 - every failure is recorded on the run
+        msg = str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e}"
+        con.execute("UPDATE runs SET status='failed', finished=?, error=? WHERE id=?", (time.time(), msg, run_id))
+        log(f"#{n} {sha[:8]}: FAILED: {msg}")
+        notify(cfg, f"PR #{n}: review failed", msg[:300], urgency="critical")
+    finally:
+        docker_rm(*containers)
+        run("docker", "network", "disconnect", "-f", name, RELAY, check=False)
+        run("docker", "network", "rm", name, check=False)
+        run("docker", "rmi", "-f", runimg, check=False)
+        if not cfg["keep_checkout"]:
+            shutil.rmtree(rundir / "repo", ignore_errors=True)
+
+
+def parse_result(stdout: str) -> dict:
+    for line in reversed(stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            data = json.loads(line)
+            if "verdict" in data:
+                return data
+    raise Fail("no structured result on omp's stdout")
+
+
+# --- commands -------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def poll_lock(wait: bool):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "poll.lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def prepare_sandbox(cfg, con):
+    """Under the poll lock: recover from a dead poller, check the gateway path."""
+    stale = con.execute("UPDATE runs SET status='failed', error='interrupted' WHERE status='running'").rowcount
+    if stale:
+        log(f"{stale} interrupted run(s) marked failed")
+    cleanup_orphans()
+    if not gateway_ok(cfg):
+        raise Fail(f"auth-gateway not answering on {cfg['gateway']}; check `systemctl --user status prq-gateway`")
+    ensure_relay(cfg)
+
+
+def drain(cfg, con, only: list[int] | None = None):
+    """Review queued runs, picking up runs queued (by `prq review`) while a batch ran."""
+    image = ensure_image(cfg)
+    filt = f" AND runs.pr IN ({','.join(map(str, only))})" if only else ""
+
+    def render():
+        c = db()
+        parts = [batch_progress(c, cfg)]
+        for r in c.execute("SELECT * FROM runs WHERE status='running' ORDER BY id"):
+            parts.append(f"#{r['pr']} {live_step(c, r, 'review')}")
+        c.close()
+        return "  ".join(p for p in parts if p)
+
+    with concurrent.futures.ThreadPoolExecutor(cfg["concurrency"]) as pool, status_line(render):
+        while ids := [r["id"] for r in con.execute(
+            "SELECT runs.id FROM runs JOIN prs ON prs.number=runs.pr "
+            f"WHERE status='queued' AND prs.open=1{filt} ORDER BY runs.id"
+        )]:
+            list(pool.map(lambda rid: review(cfg, image, rid), ids))
+
+
+def cmd_poll(cfg, args):
+    with poll_lock(wait=False) as got:
+        if not got:
+            log("another poll is running; it will pick up new work when its batch ends")
+            return
+        con = db()
+        prepare_sandbox(cfg, con)
+        for pr in sync_prs(cfg, con):
+            if enqueue(cfg, con, pr["number"], pr["head_sha"]):
+                log(f"#{pr['number']} {pr['head_sha'][:8]}: queued ({pr['author']}: {pr['title']})")
+        if not args.no_review:
+            drain(cfg, con)
+
+
+def cmd_sync(cfg, args):
+    """Pull PR, label, review and merge-queue state from GitHub now and queue new heads.
+    No poll lock: a running poll can hold it for hours, and its drain loop picks up
+    whatever this queues. Starting the service is a no-op if it's already running."""
+    con = db()
+    with step("Syncing with GitHub"):
+        queued = [pr for pr in sync_prs(cfg, con) if enqueue(cfg, con, pr["number"], pr["head_sha"])]
+    for pr in queued:
+        log(f"#{pr['number']} {pr['head_sha'][:8]}: queued ({pr['author']}: {pr['title']})")
+    if queued:
+        run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+
+
+def cmd_review(cfg, args):
+    con = db()
+    for n in args.pr:
+        pr = con.execute("SELECT * FROM prs WHERE number=?", (n,)).fetchone()
+        if not pr:
+            sync_prs(cfg, con)
+            pr = con.execute("SELECT * FROM prs WHERE number=?", (n,)).fetchone()
+        if not pr or not pr["open"]:
+            raise Fail(f"#{n} is not an open PR")
+        if enqueue(cfg, con, n, pr["head_sha"], force=True):
+            print(f"#{n} {pr['head_sha'][:8]} queued")
+        else:
+            print(f"#{n} {pr['head_sha'][:8]} already queued or running")
+    if args.now:
+        with poll_lock(wait=False) as got:
+            if not got:
+                raise Fail("a poll is running; drop --now and it will pick these up")
+            prepare_sandbox(cfg, con)
+            drain(cfg, con, only=args.pr)
+    else:
+        run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+        print("started prq-poll.service; follow with `journalctl --user -fu prq-poll`")
+
+
+def latest_run(con, n: int):
+    return con.execute("SELECT * FROM runs WHERE pr=? ORDER BY id DESC LIMIT 1", (n,)).fetchone()
+
+
+def patches_of(r) -> list[Path]:
+    return sorted((Path(r["dir"]) / "out/patches").glob("*.patch")) if r and r["dir"] else []
+
+
+# Triage groups, in the order they're worked: (key, heading, fzf tag, ANSI colour).
+GROUPS = [
+    ("merge", "READY TO MERGE", "merge", "32"),
+    ("push", "PUSH FIXES, THEN MERGE", "push", "33"),
+    ("send", "SEND BACK", "send back", "35"),
+    ("updated", "AUTHOR PUSHED SINCE YOUR REVIEW", "updated", "36"),
+    ("close", "CLOSE?", "close?", "31"),
+    ("dequeued", "DROPPED FROM MERGE QUEUE", "dequeued", "31"),
+    ("failed", "REVIEW FAILED", "failed", "31"),
+    ("reviewing", "REVIEWING", "reviewing", "34"),
+    ("waiting", "WAITING ON AUTHOR", "waiting", "2"),
+    ("queued", "IN MERGE QUEUE", "queued", "2"),
+    ("hold", "ON HOLD", "on hold", "2"),
+    ("skipped", "NOT REVIEWED (maintainer, bot or draft)", "skipped", "2"),
+]
+GROUP = {g[0]: g for g in GROUPS}
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 'es' if word.endswith('x') else 's'}"
+
+
+def triage(con, p) -> tuple[str, str]:
+    """(group, next step) for an open PR."""
+    if not p["eligible"]:
+        return "skipped", "draft" if p["draft"] else "skipped"
+    group, step = review_step(con, p)
+    # Held PRs keep being reviewed; the step says what the review would have you do.
+    return ("hold", step) if p["held"] and group not in ("queued", "reviewing") else (group, step)
+
+
+def review_step(con, p) -> tuple[str, str]:
+    n, head = p["number"], p["head_sha"]
+    r, done = latest_run(con, n), latest_done(con, n)
+    if r and r["status"] in ("queued", "running"):  # includes forced re-reviews of the same head
+        return "reviewing", live_step(con, r, "re-review" if done else "review")
+    if not (done and done["sha"] == head):
+        what = "re-review" if done else "review"
+        if r and r["status"] == "failed" and r["sha"] == head:
+            return "failed", f"{what} failed: {(r['error'] or '').splitlines()[0][:40] if r['error'] else '?'}"
+        return "reviewing", f"{what} not queued yet"
+    mine, mine_at_head = p["my_review"], p["my_review_sha"] == head
+    if done["acted"] == "merge-queued":
+        return "queued", "in merge queue"
+    if done["acted"] == "dequeued":
+        return "dequeued", "check CI; m re-queues"
+    if done["acted"] == "sent" or (mine == "CHANGES_REQUESTED" and mine_at_head):
+        return "waiting", "changes requested"
+    res = json.loads(done["result"])
+    unpushed = 0 if done["acted"] == "pushed" else len(patches_of(done))
+    theirs = sum(f["owner"] == "author" and not f["fixed"] for f in res["findings"])
+    if done["acted"] == "approved" or (mine == "APPROVED" and mine_at_head):
+        group, step = "merge", "approved; merge"
+    elif res["verdict"] == "close":
+        group, step = "close", "close"
+    elif res["verdict"] == "request_changes":
+        group = "send"
+        step = ", ".join(([f"push {plural(unpushed, 'fix')}"] if unpushed else []) + [f"send {plural(theirs, 'finding')}"])
+    elif unpushed:
+        group, step = "push", f"push {plural(unpushed, 'fix')}"
+    else:
+        group, step = "merge", "fixes pushed; approve" if done["acted"] == "pushed" else "approve"
+    # The author pushed after my review (not prq pushing my fixes): the review is news.
+    if mine and not mine_at_head and done["acted"] != "pushed":
+        group = "updated"
+    return group, step
+
+
+def cmd_ls(cfg, args):
+    if args.wide:
+        return ls_wide(args)
+    con = db()
+    where = "open=1" if args.all else "open=1 AND eligible=1"
+    rows = [(*triage(con, p), p) for p in con.execute(f"SELECT * FROM prs WHERE {where} ORDER BY number DESC")]
+    order = [g[0] for g in GROUPS]
+    rows.sort(key=lambda r: (order.index(r[0]), -r[2]["number"]))
+    color = args.fzf or sys.stdout.isatty()
+    paint = (lambda s, c: f"\033[{c}m{s}\033[0m") if color else (lambda s, c: ANSI.sub("", s))
+    aw = max((len(p["author"]) for _, _, p in rows), default=0)
+    sw = max((vlen(s) for _, s, _ in rows), default=0)
+    if args.fzf:
+        # One line per PR, number first (fzf's {1} and --id-nth); fzf cuts long lines itself.
+        tw = max(len(g[2]) for g in GROUPS)
+        for g, step_, p in rows:
+            tag = GROUP[g][2]
+            print(f"{p['number']}\t{paint(tag.ljust(tw), GROUP[g][3])}  #{p['number']}  {p['author'].ljust(aw)}  "
+                  f"{paint(vpad(step_, sw), GROUP[g][3])}  {p['title']}")
+        return
+    if b := batch_progress(con, cfg):
+        print(paint(b, "1") + "\n")
+    cols = shutil.get_terminal_size().columns if sys.stdout.isatty() else 0
+    last = None
+    for g, step, p in rows:
+        if g != last:
+            n = sum(r[0] == g for r in rows)
+            print(paint(f"{GROUP[g][1]} ({n})", "1;" + GROUP[g][3]))
+            last = g
+        lead = f"  #{p['number']}  {p['author'].ljust(aw)}  "
+        room = cols - len(lead) - sw - 2
+        title = p["title"] if not cols or len(p["title"]) <= room else p["title"][: max(room - 1, 0)] + "…"
+        print(f"{lead}{paint(vpad(step, sw), GROUP[g][3])}  {title}")
+
+
+UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review\n"
+           "p push fixes  s send back  e edit+send  a approve  m approve+merge  ^r refresh  ? layout  q quit")
+
+
+def ui_header(cfg, con, syncing: bool) -> str:
+    status = batch_progress(con, cfg) or "\033[2mno reviews running\033[22m"
+    if syncing:
+        status += f"  \033[36m{SPIN[int(time.time() * 10) % len(SPIN)]} syncing with GitHub…\033[0m"
+    elif row := con.execute("SELECT t FROM meta WHERE k='synced'").fetchone():
+        status += f"  \033[2m· synced {fmt_dur(time.time() - row['t'])} ago\033[22m"
+    return f"{UI_KEYS}\n{status}"
+
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path: str):
+        super().__init__("localhost", timeout=3)
+        self.unix_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3)
+        self.sock.connect(self.unix_path)
+
+
+def fzf_post(sock: str, actions: str):
+    c = _UnixHTTP(sock)
+    try:
+        c.request("POST", "/", body=actions.encode())
+        c.getresponse().read()
+    finally:
+        c.close()
+
+
+def ui_ticker(cfg, sock: str, ls: str, marker: Path, stop: threading.Event):
+    """Drive fzf over its --listen socket: reload when the DB changes (and every 2 s
+    while reviews run, so bars move), keep the status header current, and refresh
+    the preview while it shows a live review."""
+    con = db()
+    last_ver, last_header, tick = None, None, 0
+    while not stop.wait(0.25):  # fast enough to catch a ~1 s ^r sync; the work per tick is two tiny queries
+        tick += 1
+        with contextlib.suppress(Exception):
+            ver = con.execute("PRAGMA data_version").fetchone()[0]
+            live = con.execute("SELECT count(*) FROM runs WHERE status IN ('queued','running')").fetchone()[0]
+            acts = []
+            if ver != last_ver or (live and tick % 8 == 0):
+                acts.append(f"reload({ls})")
+                if live:
+                    acts.append("refresh-preview")
+            last_ver = ver
+            header = ui_header(cfg, con, marker.exists())
+            if header != last_header:
+                acts.append(f"change-header:{header}")  # colon form: must be last
+                last_header = header
+            if acts:
+                fzf_post(sock, "+".join(acts))
+
+
+def cmd_ui(cfg, args):
+    if not (shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty()):
+        return cmd_ls(cfg, argparse.Namespace(all=False, wide=False, fzf=False))
+    me_ = shlex.quote(str(SRC / "prq"))
+    ls = f"{me_} ls --fzf"
+    pause = r"printf '\n\033[2m[press any key]\033[0m'; read -rsn1"
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+    sock = rt / f"prq-fzf-{os.getpid()}.sock"
+    marker = rt / f"prq-fzf-{os.getpid()}.syncing"
+    sock.unlink(missing_ok=True)
+
+    def act(cmd: str) -> str:
+        return f"execute({me_} {cmd} {{1}}; {pause})+reload({ls})"
+
+    def view(cmd: str) -> str:
+        # Always page (-+F): PAGER/LESS settings that quit on short output would drop straight back to fzf.
+        return f"execute({me_} {cmd} --color {{1}} 2>&1 | less -R -+F)"
+
+    binds = {
+        "start": f"reload({ls})",
+        "enter": view("show"),
+        "d": view("show --patches"),
+        "c": view("show --comment"),
+        "p": act("push"),
+        "s": act("send"),
+        "e": act("send --edit"),
+        "a": act("approve"),
+        "m": act("approve --merge"),
+        "r": act("review"),
+        "l": f"execute({me_} log {{1}} 2>&1 | less -R -+F)",
+        "o": f"execute({me_} open {{1}}; {pause})" if os.environ.get("SSH_CONNECTION")
+        else f"execute-silent({me_} open {{1}})",
+        # Sync from GitHub first; a failed sync (offline) still reloads the local view.
+        # The marker file shows a spinner in the header until the sync ends.
+        "ctrl-r": f"execute-silent(touch {shlex.quote(str(marker))})"
+                  f"+reload({me_} sync >/dev/null 2>&1; rm -f {shlex.quote(str(marker))}; {ls})",
+        "?": "change-preview-window(down,60%,wrap|right,55%,wrap|hidden)",
+        "j": "down",
+        "k": "up",
+        "q": "abort",
+    }
+    stop = threading.Event()
+    ticker = threading.Thread(target=ui_ticker, args=(cfg, str(sock), ls, marker, stop), daemon=True)
+    try:
+        ticker.start()
+        subprocess.run(
+            [
+                "fzf", "--ansi", "--no-sort", "--no-input", "--layout=reverse", "--no-multi",
+                "--delimiter=\t", "--with-nth=2..", "--track", "--id-nth=1", "--with-shell=bash -c",
+                "--listen", str(sock),
+                "--header", ui_header(cfg, db(), False), "--header-first",
+                # Side by side only when the list keeps room for titles; stacked otherwise.
+                "--preview", f'{me_} show --color --width "$FZF_PREVIEW_COLUMNS" {{1}}',
+                "--preview-window=right,55%,wrap,<160(down,60%,wrap)",
+                *[f"--bind={k}:{v}" for k, v in binds.items()],
+            ],
+            stdin=subprocess.DEVNULL,
+        )
+    finally:
+        stop.set()
+        sock.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+
+
+def ls_wide(args):
+    con = db()
+    where = "open=1" if args.all else "open=1 AND eligible=1"
+    rows = con.execute(f"SELECT * FROM prs WHERE {where} ORDER BY number DESC").fetchall()
+    out = [("PR", "AUTHOR", "STATE", "YOU", "VERDICT", "FIXES", "AUTHOR-FINDINGS", "TITLE")]
+    for p in rows:
+        r = latest_run(con, p["number"])
+        done = latest_done(con, p["number"])
+        state = "-" if not r else r["status"]
+        if r and r["status"] == "done":
+            state = r["acted"] or "reviewed"
+        if p["head_sha"] and done and done["sha"] != p["head_sha"] and state in ("reviewed", "-"):
+            state = "head-moved"
+        if not p["eligible"]:
+            state = "skipped"
+        verdict = fixes = theirs = ""
+        if done:
+            res = json.loads(done["result"])
+            verdict = VERDICT_SHORT.get(res["verdict"], res["verdict"])
+            fixes = str(len(patches_of(done))) if done["acted"] != "pushed" else "pushed"
+            theirs = str(sum(f["owner"] == "author" for f in res["findings"]))
+        you = MY_REVIEW_SHORT.get(p["my_review"], "")
+        if you and p["my_review_sha"] and p["my_review_sha"] != p["head_sha"]:
+            you += " (pushed since)"
+        out.append((f"#{p['number']}", p["author"], state, you, verdict, fixes, theirs, p["title"][:60]))
+    widths = [max(len(row[i]) for row in out) for i in range(len(out[0]) - 1)]
+    for row in out:
+        print("  ".join(c.ljust(w) for c, w in zip(row, widths)) + "  " + row[-1])
+
+
+MY_REVIEW_SHORT = {
+    "CHANGES_REQUESTED": "changes-requested",
+    "APPROVED": "approved",
+    "DISMISSED": "dismissed",
+    "COMMENTED": "commented",
+}
+
+
+def term_width() -> int:
+    for fd in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            return os.get_terminal_size(fd.fileno()).columns
+    with contextlib.suppress(OSError), open("/dev/tty") as tty:  # stdout piped into less from fzf
+        return os.get_terminal_size(tty.fileno()).columns
+    return 100
+
+
+def render_md(text: str, width: int) -> str:
+    """Markdown rendered for the terminal by glow (headings, bold, code, tables, wrapping
+    to width); the raw markdown if glow isn't installed."""
+    if not shutil.which("glow"):
+        return text
+    style = os.environ.get("GLAMOUR_STYLE", "dark")  # glow can't detect the background from fzf's preview
+    p = subprocess.run(["glow", "-s", style, "-w", str(width), "-"], input=text, capture_output=True, text=True)
+    if p.returncode != 0:
+        return text
+    # Drop glow's blank padding lines at the ends, but not the first line's left margin.
+    return re.sub(r"^(?:[ \t]*\n)+|\s+$", "", p.stdout)
+
+
+def require_done(con, n: int):
+    r = latest_done(con, n)
+    if not r:
+        raise Fail(f"#{n} has no finished review (see `prq ls`)")
+    return r
+
+
+def cmd_show(cfg, args):
+    con = db()
+    r = latest_done(con, args.pr)
+    last = latest_run(con, args.pr)
+    live = ""
+    if last and last["status"] in ("queued", "running"):
+        live = live_block(con, last, r)
+        if args.color or not sys.stdout.isatty():
+            print(live if args.color else ANSI.sub("", live), flush=True)
+            if r:
+                print(("\033[2m" if args.color else "") + f"─── previous review ({r['sha'][:8]}) ───"
+                      + ("\033[0m" if args.color else ""), flush=True)
+            live = ""
+    if not r:
+        if not live and not (last and last["status"] in ("queued", "running")):
+            state = f"{last['status']}" + (f": {last['error']}" if last["error"] else "") if last else "not queued"
+            print(f"#{args.pr} has no finished review yet ({state}).")
+        elif live:
+            print(ANSI.sub("", live))
+        return
+    out = Path(r["dir"]) / "out"
+    res = json.loads(r["result"])
+    pt = patches_of(r)
+    if args.comment:
+        text = res["author_comment"] or "*(no author comment)*"
+    else:
+        head = [
+            f"**PR #{args.pr}** @ `{r['sha'][:8]}` · verdict **{res['verdict']}**"
+            + (f" ({r['acted']})" if r["acted"] else ""),
+            "",
+            res["summary"],
+            "",
+        ]
+        for f in res["findings"]:
+            head.append(f"- **{f['severity']}** · {f['owner']}{' · fixed' if f['fixed'] else ''}: "
+                        f"{f['title']} (`{f['where']}`)")
+        head += ["", f"**{plural(len(pt), 'fix commit')}**: `{out / 'patches'}`" if pt else "No fix commits.", "", "---", ""]
+        text = "\n".join(head) + ((out / "REVIEW.md").read_text() if (out / "REVIEW.md").exists() else "*(no REVIEW.md)*")
+    if args.patches:
+        text += "\n\n" + "\n".join(f"````diff\n{p.read_text()}\n````" for p in pt)
+    if not sys.stdout.isatty() and not args.color:  # piped: the markdown itself
+        print(text)
+        return
+    # One column short of the pane: fzf's preview scrollbar takes the last one.
+    text = render_md(text, (args.width or term_width()) - 1)
+    if live:  # paged view of a PR under re-review: progress on top
+        text = f"{live}\n\033[2m─── previous review ({r['sha'][:8]}) ───\033[0m\n{text}"
+    if sys.stdout.isatty():
+        subprocess.run(["less", "-R", "-+F"], input=text, text=True)
+    else:
+        print(text)
+
+
+def confirm(q: str, yes: bool) -> bool:
+    if yes:
+        return True
+    return input(f"{q} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def cmd_push(cfg, args):
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    patches = patches_of(r)
+    if not patches or r["acted"] == "pushed":
+        raise Fail(f"#{n}: no unpushed fix commits")
+    co = cfg["checkout"]
+    with step(f"Checking #{n} on GitHub"):
+        live = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,headRefName,headRepositoryOwner,headRepository,maintainerCanModify,isCrossRepository")
+    if live["headRefOid"] != r["sha"]:
+        raise Fail(f"#{n} moved to {live['headRefOid'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    if live["isCrossRepository"] and not live["maintainerCanModify"]:
+        raise Fail(f"#{n}: the author disabled maintainer edits; use `prq send {n}` instead")
+    owner, ref = live["headRepositoryOwner"]["login"], live["headRefName"]
+    remote = "origin"
+    with step(f"Fetching {owner}:{ref}"):
+        if live["isCrossRepository"]:
+            remote = owner
+            url = f"https://github.com/{owner}/{live['headRepository']['name']}.git"
+            if run("git", "-C", co, "remote", "get-url", remote, check=False, stderr=subprocess.DEVNULL) != url:
+                run("git", "-C", co, "remote", "remove", remote, check=False, stderr=subprocess.DEVNULL)
+                run("git", "-C", co, "remote", "add", remote, url)
+        run("git", "-C", co, "fetch", "-q", remote, f"+refs/heads/{ref}:refs/remotes/{remote}/{ref}")
+
+    # The patches only need somewhere to become commits: a detached scratch checkout of
+    # the reviewed head, removed afterwards. No branch, no .env, no dev stack, no tests.
+    wt = Path(tempfile.mkdtemp(prefix=f"prq-push-{n}-"))
+    try:
+        with step(f"Applying {plural(len(patches), 'fix commit')}"):
+            run("git", "-C", co, "worktree", "add", "-q", "--detach", wt, r["sha"])
+            p = subprocess.run(["git", "-C", wt, "am", "-q", "--3way", *patches], capture_output=True, text=True)
+            if p.returncode != 0:
+                raise Fail(f"patches didn't apply\n{p.stderr.strip()}")
+        subprocess.run(["git", "-C", wt, "--no-pager", "log", "--stat", f"{r['sha']}..HEAD"])
+        new = run("git", "-C", wt, "rev-parse", "HEAD")
+        subjects = run("git", "-C", wt, "log", "--format=- %s (%h)", f"{r['sha']}..HEAD")
+        if not confirm(f"\nPush {len(patches)} commit(s) to {owner}:{ref} (PR #{n})?", args.yes):
+            print("Not pushed.")
+            return
+        with step(f"Pushing {new[:8]} to {owner}:{ref}"):
+            # git-lfs's pre-push asks the fork's lock API, which only lets the fork's owner in
+            # ("You must have push access to verify locks") even though maintainer edits allow the push.
+            run("git", "-C", wt, "-c", "lfs.locksverify=false", "push", "-q", remote, f"HEAD:refs/heads/{ref}")
+    finally:
+        run("git", "-C", co, "worktree", "remove", "--force", wt, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+    # Record the pushed head as reviewed, so the poller doesn't re-review our own commits.
+    con.execute("UPDATE runs SET acted='pushed' WHERE id=?", (r["id"],))
+    con.execute(
+        "INSERT INTO runs(pr, sha, prev_sha, base_sha, status, created, started, finished, dir, verdict, summary, result, acted)"
+        " VALUES(?,?,?,?,'done',?,?,?,?,?,?,?,'pushed')",
+        (n, new, r["sha"], r["base_sha"], time.time(), time.time(), time.time(), r["dir"], r["verdict"], r["summary"], r["result"]),
+    )
+    con.execute("UPDATE prs SET head_sha=? WHERE number=?", (new, n))
+    if args.comment or (not args.yes and confirm("Comment on the PR with the list of fixes?", False)):
+        with step("Commenting"):
+            run("gh", "pr", "comment", str(n), "-R", cfg["repo"], "--body", f"I pushed a few fixes:\n\n{subjects}")
+
+
+def cmd_send(cfg, args):
+    con = db()
+    r = require_done(con, args.pr)
+    body = json.loads(r["result"])["author_comment"].strip()
+    if not body and not args.edit:
+        raise Fail(f"#{args.pr} has no draft comment (verdict {r['verdict']}); `prq send {args.pr} --edit` writes one")
+    if args.edit:
+        with tempfile.NamedTemporaryFile("w+", suffix=".md", delete=False) as f:
+            f.write(body)
+        subprocess.run([os.environ.get("EDITOR", "vi"), f.name])
+        body = Path(f.name).read_text().strip()
+        os.unlink(f.name)
+    if not body:
+        raise Fail("empty comment; nothing sent")
+    print(body)
+    if not confirm(f"\nPost this as a 'request changes' review on #{args.pr}?", args.yes):
+        return
+    with step(f"Posting the review on #{args.pr}"):
+        run("gh", "pr", "review", str(args.pr), "-R", cfg["repo"], "--request-changes", "--body", body)
+        con.execute("UPDATE runs SET acted='sent' WHERE id=?", (r["id"],))
+        sync_my_review(cfg, con, args.pr)
+
+
+def cmd_approve(cfg, args):
+    con = db()
+    r = require_done(con, args.pr)
+    with step(f"Checking #{args.pr} on GitHub"):
+        pv = gh_json("pr", "view", str(args.pr), "-R", cfg["repo"], "--json", "headRefOid,labels")
+        sync_my_review(cfg, con, args.pr)
+    live = pv["headRefOid"]
+    if live != r["sha"]:
+        raise Fail(f"#{args.pr} head is {live[:8]}, the review covers {r['sha'][:8]}")
+    if args.merge and any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
+        raise Fail(f"#{args.pr} is labelled {cfg['hold_label']}; remove the label to merge it")
+    p = con.execute("SELECT my_review, my_review_sha FROM prs WHERE number=?", (args.pr,)).fetchone()
+    approved = p["my_review"] == "APPROVED" and p["my_review_sha"] == live
+    if approved and not args.merge:
+        raise Fail(f"#{args.pr} is already approved at {live[:8]}; `prq approve {args.pr} --merge` merges it")
+    q = ("Merge" if approved else "Approve") + f" #{args.pr}" + (" and merge it" if args.merge and not approved else "") + "?"
+    if not confirm(q, args.yes):
+        return
+    if not approved:
+        with step(f"Approving #{args.pr}"):
+            run("gh", "pr", "review", str(args.pr), "-R", cfg["repo"], "--approve")
+            con.execute("UPDATE runs SET acted='approved' WHERE id=?", (r["id"],))
+            sync_my_review(cfg, con, args.pr)
+    if args.merge:
+        with step(f"Merging #{args.pr}"):
+            acted, detail = merge(cfg, args.pr)
+            con.execute("UPDATE runs SET acted=? WHERE id=?", (acted, r["id"]))
+        print(detail)
+
+
+def merge(cfg, n: int) -> tuple[str, str]:
+    """Merge #n, through the merge queue when the base branch has one. gh's merge
+    queue path goes through auto-merge, which this repo disables, so enqueue directly."""
+    owner, name = cfg["repo"].split("/")
+    pr = gh_json(
+        "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={n}", "-f",
+        "query=query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)"
+        "{pullRequest(number:$n){id isMergeQueueEnabled}}}",
+    )["data"]["repository"]["pullRequest"]
+    if not pr["isMergeQueueEnabled"]:
+        run("gh", "pr", "merge", str(n), "-R", cfg["repo"], "--merge")
+        return "merged", "Merged."
+    entry = gh_json(
+        "api", "graphql", "-F", f"id={pr['id']}", "-f",
+        "query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}",
+    )["data"]["enqueuePullRequest"]["mergeQueueEntry"]
+    return "merge-queued", f"In the merge queue at position {entry['position']} ({entry['state'].lower()})."
+
+
+def cmd_log(cfg, args):
+    con = db()
+    r = latest_run(con, args.pr)
+    if not r:
+        raise Fail(f"#{args.pr} has no runs")
+    print(f"run {r['id']} {r['sha'][:8]} {r['status']}" + (f": {r['error']}" if r["error"] else ""))
+    if r["dir"]:
+        for f in ("in/prep.log", "omp.log"):
+            p = Path(r["dir"]) / f
+            if p.exists():
+                print(f"\n== {p}\n" + "\n".join(p.read_text().splitlines()[-40:]))
+
+
+def cmd_open(cfg, args):
+    url = f"https://github.com/{cfg['repo']}/pull/{args.pr}/files"
+    if not os.environ.get("SSH_CONNECTION"):
+        run("xdg-open", url, check=False)
+        return
+    # Over SSH a browser here is useless: copy to the client's clipboard (OSC 52,
+    # passed through by iTerm2/Ghostty/WezTerm/kitty) and print a clickable link.
+    with open("/dev/tty", "w") as tty:
+        tty.write(f"\033]52;c;{base64.b64encode(url.encode()).decode()}\a")
+        tty.write(f"\033]8;;{url}\033\\{url}\033]8;;\033\\\n(copied to your clipboard)\n")
+
+
+def cmd_setup(cfg, args):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.chmod(0o700)
+    tok = CONFIG_DIR / "client.token"
+    if not tok.exists():
+        tok.write_text(os.urandom(32).hex())
+        tok.chmod(0o600)
+    model = cfg["model"]
+    provider = model.split("/", 1)[0]
+    # Bind the client token to this provider's OAuth accounts (never API keys).
+    accounts, current = [], None
+    for line in run(OMP_BIN, "usage", "accounts").splitlines():
+        if line and not line.startswith(" "):
+            current = line.strip()
+        elif current == provider and line.strip():
+            accounts.append(line.split()[0])
+    clients = {"prq": {"tokenSha256": hashlib.sha256(tok.read_text().strip().encode()).hexdigest(), "models": [model]}}
+    if accounts:
+        clients["prq"]["accounts"] = {provider: accounts}
+    tmp = CONFIG_DIR / "gateway-clients.json.tmp"
+    tmp.write_text(json.dumps(clients, indent=2))
+    tmp.chmod(0o600)
+    tmp.rename(CONFIG_DIR / "gateway-clients.json")
+    units = HOME / ".config/systemd/user"
+    units.mkdir(parents=True, exist_ok=True)
+    for u in (SRC / "systemd").iterdir():
+        (units / u.name).unlink(missing_ok=True)
+        (units / u.name).symlink_to(u)
+    bin_link = HOME / ".local/bin/prq"
+    bin_link.unlink(missing_ok=True)
+    bin_link.symlink_to(SRC / "prq")
+    run("systemctl", "--user", "daemon-reload")
+    run("systemctl", "--user", "enable", "--now", "prq-broker.service", "prq-gateway.service")
+    for _ in range(30):
+        if gateway_ok(cfg):
+            break
+        time.sleep(1)
+    else:
+        raise Fail("gateway didn't come up; `journalctl --user -u prq-gateway`")
+    ensure_relay(cfg)
+    ensure_image(cfg)
+    if args.no_timer:
+        print("prq is set up; start polling with `systemctl --user enable --now prq-poll.timer`.")
+        return
+    run("systemctl", "--user", "enable", "--now", "prq-poll.timer")
+    print("prq is set up: the timer polls every 5 minutes. `prq ls` shows the queue.")
+
+
+def cmd_status(cfg, args):
+    for u in ("prq-broker.service", "prq-gateway.service", "prq-poll.timer", "prq-poll.service"):
+        print(f"{u:22} {run('systemctl', '--user', 'is-active', u, check=False)}")
+    print(f"{'gateway':22} {'ok' if gateway_ok(cfg) else 'DOWN'} ({cfg['gateway']})")
+    print(f"{'relay':22} {run('docker', 'inspect', '-f', '{{.State.Status}}', RELAY, check=False) or 'missing'}")
+    con = db()
+    for row in con.execute("SELECT status, count(*) c FROM runs GROUP BY status ORDER BY status"):
+        print(f"runs {row['status']:17} {row['c']}")
+    color = sys.stdout.isatty()
+    out = (lambda s: s) if color else (lambda s: ANSI.sub("", s))
+    if b := batch_progress(con, cfg):
+        print("\n" + out(b))
+        for r in con.execute("SELECT * FROM runs WHERE status IN ('running','queued') ORDER BY status DESC, id"):
+            print(out(f"  #{r['pr']:<5} {live_step(con, r, 'review')}"))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="prq", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("ui", help="interactive triage (the default): list, review preview, one-key actions")
+    sub.add_parser("sync", help="pull PR state from GitHub now and queue new heads (no reviewing)")
+    s = sub.add_parser("poll", help="sync PRs, queue new heads, review them (the timer runs this)")
+    s.add_argument("--no-review", action="store_true", help="only sync and queue")
+    s = sub.add_parser("review", help="(re)review PRs at their current head")
+    s.add_argument("pr", type=int, nargs="+")
+    s.add_argument("--now", action="store_true", help="run in the foreground instead of via the poll service")
+    s = sub.add_parser("ls", help="list PRs grouped by what to do next")
+    s.add_argument("--all", action="store_true", help="include skipped authors")
+    s.add_argument("--wide", action="store_true", help="the raw state/verdict/fix columns instead")
+    s.add_argument("--fzf", action="store_true", help=argparse.SUPPRESS)
+    s = sub.add_parser("show", help="show the latest review")
+    s.add_argument("pr", type=int)
+    s.add_argument("--patches", action="store_true", help="append the fix patches")
+    s.add_argument("--comment", action="store_true", help="show only the draft author comment")
+    s.add_argument("--color", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--width", type=int, help=argparse.SUPPRESS)
+    s = sub.add_parser("push", help="apply the fix commits on the reviewed head and push them to the contributor's branch")
+    s.add_argument("pr", type=int)
+    s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--comment", action="store_true", help="also comment with the list of fixes")
+    s = sub.add_parser("send", help="post the draft author comment as a 'request changes' review")
+    s.add_argument("pr", type=int)
+    s.add_argument("-e", "--edit", action="store_true", help="edit the comment first")
+    s.add_argument("-y", "--yes", action="store_true")
+    s = sub.add_parser("approve", help="approve the PR (optionally merge)")
+    s.add_argument("pr", type=int)
+    s.add_argument("--merge", action="store_true")
+    s.add_argument("-y", "--yes", action="store_true")
+    sub.add_parser("log", help="show logs of the latest run").add_argument("pr", type=int)
+    sub.add_parser("open", help="open the PR's diff in the browser").add_argument("pr", type=int)
+    sub.add_parser("setup", help="install the services and timer, build the sandbox image").add_argument(
+        "--no-timer", action="store_true", help="don't enable the poll timer yet")
+    sub.add_parser("status", help="services, gateway and queue health")
+    args = ap.parse_args()
+    args.cmd = args.cmd or "ui"
+    cfg = load_config()
+    try:
+        globals()[f"cmd_{args.cmd}"](cfg, args)
+    except Fail as e:
+        sys.exit(f"prq: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

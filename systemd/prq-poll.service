@@ -1,0 +1,10 @@
+[Unit]
+Description=prq: poll openzim/wp1 PRs and review new heads
+Wants=prq-gateway.service
+After=prq-gateway.service
+
+[Service]
+Type=oneshot
+# A poll drains the whole review queue, which can take hours on a backlog.
+TimeoutStartSec=infinity
+ExecStart=%h/.local/bin/prq poll

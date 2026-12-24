@@ -1,0 +1,16 @@
+[Unit]
+Description=prq: omp auth-gateway for the review sandboxes (docker0 only, scoped client token)
+Requires=prq-broker.service
+After=prq-broker.service
+
+[Service]
+Environment=OMP_AUTH_BROKER_URL=http://127.0.0.1:8766
+# Bound to the docker0 address: reachable from containers on the default
+# bridge (the prq-relay container), not from the LAN. docker0 may not exist
+# yet at login, hence the restart loop.
+ExecStart=%h/.bun/bin/omp auth-gateway serve --bind=172.17.0.1:4777 --clients=%h/.config/prq/gateway-clients.json
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

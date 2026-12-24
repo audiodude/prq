@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "required": ["verdict", "summary", "findings", "fix_commits", "author_comment", "checks"],
+  "properties": {
+    "verdict": {
+      "enum": ["approve", "approve_with_fixes", "request_changes", "close"]
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two to four sentences for the maintainer: what the PR does, whether it works, what is left."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "owner", "title", "where", "fixed"],
+        "properties": {
+          "severity": { "enum": ["blocker", "major", "minor", "nit"] },
+          "owner": { "enum": ["me", "author"] },
+          "title": { "type": "string" },
+          "where": { "type": "string" },
+          "fixed": { "type": "boolean" }
+        }
+      }
+    },
+    "fix_commits": {
+      "type": "integer",
+      "description": "Number of commits written to /out/patches."
+    },
+    "author_comment": {
+      "type": "string",
+      "description": "Markdown review body for the PR author covering only owner=author findings; empty when there are none."
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["command", "result"],
+        "properties": {
+          "command": { "type": "string" },
+          "result": { "enum": ["pass", "fail", "not_run"] },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=prq: omp auth-broker over the local credential store (loopback only)
+
+[Service]
+ExecStart=%h/.bun/bin/omp auth-broker serve --bind=127.0.0.1:8766
+Restart=on-failure
+RestartSec=10
+# The broker finishes an in-flight OAuth refresh for up to 125 s on SIGTERM.
+TimeoutStopSec=135
+
+[Install]
+WantedBy=default.target

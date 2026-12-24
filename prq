@@ -136,7 +136,8 @@ def db() -> sqlite3.Connection:
     )
     cols = {r["name"] for r in con.execute("PRAGMA table_info(prs)")}
     # INTEGER matters for held: a TEXT column would store 0 as the truthy string "0".
-    for col, typ in (("my_review", "TEXT"), ("my_review_sha", "TEXT"), ("my_review_key", "TEXT"), ("held", "INTEGER")):
+    for col, typ in (("my_review", "TEXT"), ("my_review_sha", "TEXT"), ("my_review_key", "TEXT"), ("held", "INTEGER"),
+                     ("conflicts", "INTEGER")):
         if col not in cols:
             con.execute(f"ALTER TABLE prs ADD COLUMN {col} {typ}")
     run_cols = {r["name"] for r in con.execute("PRAGMA table_info(runs)")}
@@ -370,7 +371,7 @@ def status_line(render):
 
 PR_FIELDS = (
     "number,title,author,isDraft,headRefName,headRefOid,headRepositoryOwner,headRepository,"
-    "baseRefName,url,updatedAt,latestReviews,labels"
+    "baseRefName,url,updatedAt,latestReviews,labels,mergeable"
 )
 
 
@@ -416,19 +417,25 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
     for p in prs:
         author = p["author"]["login"]
         eligible = not p["author"].get("is_bot") and author not in staff and not (cfg["skip_drafts"] and p["isDraft"])
+        # GitHub computes mergeability lazily: UNKNOWN (the list call starts the computation) keeps the last value.
+        conflicts = {"CONFLICTING": 1, "MERGEABLE": 0}.get(p.get("mergeable"))
+        old = con.execute("SELECT conflicts FROM prs WHERE number=?", (p["number"],)).fetchone()
+        if eligible and conflicts == 1 and old and old["conflicts"] == 0:
+            log(f"#{p['number']}: now conflicts with {p['baseRefName']}")
+            notify(cfg, f"PR #{p['number']}: merge conflict", f"{p['title']} now conflicts with {p['baseRefName']}.")
         con.execute(
             """INSERT INTO prs(number, author, title, url, head_owner, head_repo, head_ref, head_sha,
-                   base_ref, draft, eligible, open, updated_at, held) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?)
+                   base_ref, draft, eligible, open, updated_at, held, conflicts) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)
                ON CONFLICT(number) DO UPDATE SET author=excluded.author, title=excluded.title,
                url=excluded.url, head_owner=excluded.head_owner, head_repo=excluded.head_repo,
                head_ref=excluded.head_ref, head_sha=excluded.head_sha, base_ref=excluded.base_ref,
                draft=excluded.draft, eligible=excluded.eligible, open=1, updated_at=excluded.updated_at,
-               held=excluded.held""",
+               held=excluded.held, conflicts=COALESCE(excluded.conflicts, prs.conflicts)""",
             (
                 p["number"], author, p["title"], p["url"],
                 (p.get("headRepositoryOwner") or {}).get("login"), (p.get("headRepository") or {}).get("name"),
                 p["headRefName"], p["headRefOid"], p["baseRefName"], int(p["isDraft"]), int(eligible), p["updatedAt"],
-                int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or [])),
+                int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or [])), conflicts,
             ),
         )
         seen.append(p["number"])
@@ -479,6 +486,8 @@ def merge_when_green(cfg, con):
         n, done = p["number"], latest_done(con, p["number"])
         if not done or done["acted"] != "merge-pending" or done["sha"] != p["head_sha"]:
             continue  # a new push leaves the reviewed head; the PR goes back through review
+        if p["conflicts"]:
+            continue  # listed under CONFLICTS; it can't merge until the author resolves them
         if p["held"]:
             con.execute("UPDATE runs SET acted='approved' WHERE id=?", (done["id"],))
             log(f"#{n}: labelled {cfg['hold_label']}; not merging when CI passes")
@@ -1004,6 +1013,7 @@ GROUPS = [
     ("send", "SEND BACK", "send back", "35"),
     ("updated", "AUTHOR PUSHED SINCE YOUR REVIEW", "updated", "36"),
     ("close", "CLOSE?", "close?", "31"),
+    ("conflicts", "CONFLICTS WITH MAIN", "conflicts", "31"),
     ("dequeued", "DROPPED FROM MERGE QUEUE", "dequeued", "31"),
     ("blocked", "REQUIRED CHECKS FAILED", "ci failed", "31"),
     ("failed", "REVIEW FAILED", "failed", "31"),
@@ -1025,6 +1035,8 @@ def triage(con, p) -> tuple[str, str]:
     if not p["eligible"]:
         return "skipped", "draft" if p["draft"] else "skipped"
     group, step = review_step(con, p)
+    if p["conflicts"] and group in ("merge", "push", "updated", "dequeued", "blocked", "queued"):
+        group, step = "conflicts", f"conflicts with {p['base_ref']}; was: {step}"
     # Held PRs keep being reviewed; the step says what the review would have you do.
     return ("hold", step) if p["held"] and group not in ("queued", "reviewing") else (group, step)
 
@@ -1443,13 +1455,13 @@ def cmd_approve(cfg, args):
     con = db()
     r = require_done(con, args.pr)
     with step(f"Checking #{args.pr} on GitHub"):
-        pv = gh_json("pr", "view", str(args.pr), "-R", cfg["repo"], "--json", "headRefOid,labels")
+        pv = gh_json("pr", "view", str(args.pr), "-R", cfg["repo"], "--json", "headRefOid,labels,mergeable,baseRefName")
         sync_my_review(cfg, con, args.pr)
     live = pv["headRefOid"]
     if live != r["sha"]:
         raise Fail(f"#{args.pr} head is {live[:8]}, the review covers {r['sha'][:8]}")
-    if args.merge and any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
-        raise Fail(f"#{args.pr} is labelled {cfg['hold_label']}; remove the label to merge it")
+    if args.merge:
+        refuse_unmergeable(cfg, args.pr, pv)
     p = con.execute("SELECT my_review, my_review_sha FROM prs WHERE number=?", (args.pr,)).fetchone()
     approved = p["my_review"] == "APPROVED" and p["my_review_sha"] == live
     if approved and not args.merge:
@@ -1469,6 +1481,14 @@ def cmd_approve(cfg, args):
         print(detail)
 
 
+def refuse_unmergeable(cfg, n: int, pv: dict):
+    """Fail before approving or pushing anything for a merge that can't happen."""
+    if any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
+        raise Fail(f"#{n} is labelled {cfg['hold_label']}; remove the label to merge it")
+    if pv["mergeable"] == "CONFLICTING":  # UNKNOWN (still computing) is let through; the merge itself re-checks
+        raise Fail(f"#{n} conflicts with {pv['baseRefName']}; the author needs to rebase or merge {pv['baseRefName']}")
+
+
 def cmd_bingo(cfg, args):
     """Push the fixes (if any), approve, and merge, behind one confirmation."""
     con = db()
@@ -1477,11 +1497,10 @@ def cmd_bingo(cfg, args):
     patches = [] if r["acted"] == "pushed" else patches_of(r)
     # Refuse up front what approve --merge would refuse, so nothing gets pushed for a merge that can't happen.
     with step(f"Checking #{n} on GitHub"):
-        pv = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,labels")
+        pv = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,labels,mergeable,baseRefName")
     if pv["headRefOid"] != r["sha"]:
         raise Fail(f"#{n} moved to {pv['headRefOid'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
-    if any(lb["name"] == cfg["hold_label"] for lb in pv["labels"]):
-        raise Fail(f"#{n} is labelled {cfg['hold_label']}; remove the label to merge it")
+    refuse_unmergeable(cfg, n, pv)
     for p in patches:
         # format-patch folds long subjects onto indented continuation lines.
         m = re.search(r"^Subject: (?:\[PATCH[^\]]*\] )?(.*(?:\n[ \t].*)*)", Path(p).read_text(), re.M)

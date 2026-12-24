@@ -446,6 +446,7 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
     con.execute(f"UPDATE prs SET open=0 WHERE number NOT IN ({marks})", seen)
     con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr NOT IN ({marks})", seen)
     check_merge_queue(cfg, con)
+    merge_when_green(cfg, con)
     con.execute("INSERT OR REPLACE INTO meta VALUES('synced', '', ?)", (time.time(),))
     return con.execute("SELECT * FROM prs WHERE open=1 AND eligible=1 ORDER BY number").fetchall()
 
@@ -468,6 +469,35 @@ def check_merge_queue(cfg, con):
             con.execute("UPDATE runs SET acted='dequeued' WHERE id=?", (done["id"],))
             log(f"#{p['number']}: dropped from the merge queue")
             notify(cfg, f"PR #{p['number']}: dropped from merge queue", "Check the merge group CI; `m` re-queues it.", "critical")
+
+
+def merge_when_green(cfg, con):
+    """Merge PRs you pressed `m` on while CI was running, once their required checks pass."""
+    for p in con.execute("SELECT * FROM prs WHERE open=1").fetchall():
+        n, done = p["number"], latest_done(con, p["number"])
+        if not done or done["acted"] != "merge-pending" or done["sha"] != p["head_sha"]:
+            continue  # a new push leaves the reviewed head; the PR goes back through review
+        if p["held"]:
+            con.execute("UPDATE runs SET acted='approved' WHERE id=?", (done["id"],))
+            log(f"#{n}: labelled {cfg['hold_label']}; not merging when CI passes")
+            continue
+        failed, pending = required_checks(cfg, n)
+        if failed:
+            con.execute("UPDATE runs SET acted='merge-blocked' WHERE id=?", (done["id"],))
+            log(f"#{n}: required checks failed ({', '.join(failed)}); not merging")
+            notify(cfg, f"PR #{n}: required checks failed", ", ".join(failed), "critical")
+            continue
+        if pending:
+            continue
+        try:
+            acted, detail = merge(cfg, n)
+        except Fail as e:
+            log(f"#{n}: merge after CI failed: {e}")
+            continue
+        con.execute("UPDATE runs SET acted=? WHERE id=?", (acted, done["id"]))
+        if acted != "merge-pending":
+            log(f"#{n}: CI passed; {detail}")
+            notify(cfg, f"PR #{n}: CI passed", detail)
 
 
 # --- queue ----------------------------------------------------------------
@@ -910,10 +940,11 @@ GROUPS = [
     ("updated", "AUTHOR PUSHED SINCE YOUR REVIEW", "updated", "36"),
     ("close", "CLOSE?", "close?", "31"),
     ("dequeued", "DROPPED FROM MERGE QUEUE", "dequeued", "31"),
+    ("blocked", "REQUIRED CHECKS FAILED", "ci failed", "31"),
     ("failed", "REVIEW FAILED", "failed", "31"),
     ("reviewing", "REVIEWING", "reviewing", "34"),
     ("waiting", "WAITING ON AUTHOR", "waiting", "2"),
-    ("queued", "IN MERGE QUEUE", "queued", "2"),
+    ("queued", "MERGING", "merging", "2"),
     ("hold", "ON HOLD", "on hold", "2"),
     ("skipped", "NOT REVIEWED (maintainer, bot or draft)", "skipped", "2"),
 ]
@@ -946,8 +977,12 @@ def review_step(con, p) -> tuple[str, str]:
     mine, mine_at_head = p["my_review"], p["my_review_sha"] == head
     if done["acted"] == "merge-queued":
         return "queued", "in merge queue"
+    if done["acted"] == "merge-pending":
+        return "queued", "merges when CI passes"
     if done["acted"] == "dequeued":
         return "dequeued", "check CI; m re-queues"
+    if done["acted"] == "merge-blocked":
+        return "blocked", "fix CI; m retries"
     if done["acted"] == "sent" or (mine == "CHANGES_REQUESTED" and mine_at_head):
         return "waiting", "changes requested"
     res = json.loads(done["result"])
@@ -1366,22 +1401,61 @@ def cmd_approve(cfg, args):
         print(detail)
 
 
+CHECK_FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+
+
+def required_checks(cfg, n: int) -> tuple[list[str], list[str]]:
+    """(failed, pending) names of the head commit's required checks."""
+    owner, name = cfg["repo"].split("/")
+    pr = gh_json(
+        "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={n}", "-f",
+        "query=query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)"
+        "{pullRequest(number:$n){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{"
+        "__typename ... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n)}"
+        " ... on StatusContext{context state isRequired(pullRequestNumber:$n)}}}}}}}}}}",
+    )["data"]["repository"]["pullRequest"]
+    rollup = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+    failed, pending = [], []
+    for c in (rollup or {}).get("contexts", {}).get("nodes", []):
+        if not c.get("isRequired"):
+            continue
+        if c["__typename"] == "CheckRun":
+            label, done, bad = c["name"], c["status"] == "COMPLETED", c["conclusion"] in CHECK_FAILED
+        else:
+            label, done, bad = c["context"], c["state"] not in ("PENDING", "EXPECTED"), c["state"] in CHECK_FAILED
+        (failed if bad else pending if not done else []).append(label)
+    return failed, pending
+
+
 def merge(cfg, n: int) -> tuple[str, str]:
-    """Merge #n, through the merge queue when the base branch has one. gh's merge
-    queue path goes through auto-merge, which this repo disables, so enqueue directly."""
+    """Merge #n, through the merge queue when the base branch has one (gh's merge queue
+    path goes through auto-merge, which this repo disables, so enqueue directly). With
+    required checks still running it returns merge-pending; the poller retries."""
+    failed, pending = required_checks(cfg, n)
+    if failed:
+        raise Fail(f"#{n}: required checks failed: {', '.join(failed)}")
+    later = "merge-pending", "CI is still running ({}); the poller merges it when the required checks pass."
+    if pending:
+        return later[0], later[1].format(", ".join(pending))
     owner, name = cfg["repo"].split("/")
     pr = gh_json(
         "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={n}", "-f",
         "query=query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)"
         "{pullRequest(number:$n){id isMergeQueueEnabled}}}",
     )["data"]["repository"]["pullRequest"]
-    if not pr["isMergeQueueEnabled"]:
-        run("gh", "pr", "merge", str(n), "-R", cfg["repo"], "--merge")
-        return "merged", "Merged."
-    entry = gh_json(
-        "api", "graphql", "-F", f"id={pr['id']}", "-f",
-        "query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}",
-    )["data"]["enqueuePullRequest"]["mergeQueueEntry"]
+    try:
+        if not pr["isMergeQueueEnabled"]:
+            run("gh", "pr", "merge", str(n), "-R", cfg["repo"], "--merge")
+            return "merged", "Merged."
+        entry = gh_json(
+            "api", "graphql", "-F", f"id={pr['id']}", "-f",
+            "query=mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}",
+        )["data"]["enqueuePullRequest"]["mergeQueueEntry"]
+    except Fail as e:
+        # A required check that hasn't reported yet isn't in the rollup at all.
+        if "status check" in str(e):
+            return later[0], later[1].format("waiting for a required check to report")
+        raise
     return "merge-queued", f"In the merge queue at position {entry['position']} ({entry['state'].lower()})."
 
 

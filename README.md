@@ -77,7 +77,7 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `o` / `l` | open the PR diff in the browser / run log |
 | `p` | push the fix commits to the contributor's branch |
 | `s` / `e` | send the draft as a "request changes" review / edit it first |
-| `a` / `m` | approve / approve and merge (or enqueue, if the branch has a merge queue) |
+| `a` / `m` | approve / approve and merge (or enqueue, if the branch has a merge queue). If required checks are still running, the poller merges once they pass |
 | `r` | re-review at the current head |
 | `ctrl-r` | sync with GitHub now |
 | `?` | switch the preview layout |

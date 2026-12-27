@@ -719,13 +719,16 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             if (Path(prev["dir"]) / "out" / f).exists():
                 shutil.copy(Path(prev["dir"]) / "out" / f, prev_dir / f)
         prev_input = "- `/in/prev/REVIEW.md`, `/in/prev/result.json`: your review of this head, which the maintainer is replying to."
-        earlier = [x["note"] for x in con.execute(
-            "SELECT note FROM runs WHERE pr=? AND sha=? AND status='done' AND note IS NOT NULL ORDER BY id", (n, sha))]
         quote = lambda s: "\n".join("> " + line for line in s.strip().splitlines())  # noqa: E731
+        earlier = [
+            "The maintainer wrote:\n\n" + quote(x["note"])
+            + (f"\n\nYou replied:\n\n{quote(rep)}" if (rep := json.loads(x["result"]).get("reply")) else "")
+            for x in thread(con, n, sha)
+        ]
         prev_block = (
             (f"- your {plural(carried_n, 'fix commit')} from that review are already on top of the PR head "
              f"(`git log {sha}..pr`).\n" if carried_n else "")
-            + ("Earlier replies on this head, already handled:\n\n" + "\n\n".join(map(quote, earlier)) + "\n\n" if earlier else "")
+            + ("\nEarlier conversation on this head, already handled:\n\n" + "\n\n".join(earlier) + "\n" if earlier else "")
         )
         if resolving:
             prev_block += (
@@ -739,9 +742,11 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             )
         else:
             prev_block += (
-                "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and replied:\n\n"
-                + quote(note) + "\n\nDo what they ask. Keep your earlier fix commits unless they say otherwise; "
-                "re-run only the checks the change affects.\n"
+                "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and wrote:\n\n"
+                + quote(note) + "\n\nIt may be a question, an instruction, or both. Answer questions directly and "
+                "concretely in `reply`, with file:line references and evidence; run code, tests or probes when that's "
+                "what it takes to know. Do what instructions ask, and say in `reply` what you did. Keep your earlier "
+                "fix commits unless told otherwise; re-run only the checks a change affects.\n"
             )
         prev_block += (
             "\nThen redo steps 3-5 for the whole PR: export every fix commit (including the earlier ones), and write "
@@ -749,7 +754,9 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             "becomes owner `me`, fixed). "
             + ("Add a `## Conflict resolution` section listing each conflicted file and how you resolved it, and "
                "re-check earlier findings against main's changes. " if resolving else
-               "Mention the reply and what you did about it in the summary. ")
+               "If the message only asked a question and the answer changes nothing, keep the review as it was: "
+               "re-export the fix commits, copy /in/prev/REVIEW.md to /out/REVIEW.md, and repeat the previous "
+               "result's fields with your `reply`. ")
             + "\n"
         )
         if resolving or carried_bundle:
@@ -878,10 +885,13 @@ def review(cfg, image: str, run_id: int):
             f" in {fmt_dur(time.time() - t_start)}")
         if b := batch_progress(con, cfg):
             log(ANSI.sub("", b))
-        notify(
-            cfg, f"PR #{n}: {VERDICT_SHORT.get(result['verdict'], result['verdict'])}",
-            f"{pr['title']}\n{patches} fix commit(s) ready, {theirs} finding(s) for the author\n\n{result['summary']}",
-        )
+        if r["note"] and result.get("reply"):
+            notify(cfg, f"PR #{n}: the reviewer replied", result["reply"][:400])
+        else:
+            notify(
+                cfg, f"PR #{n}: {VERDICT_SHORT.get(result['verdict'], result['verdict'])}",
+                f"{pr['title']}\n{patches} fix commit(s) ready, {theirs} finding(s) for the author\n\n{result['summary']}",
+            )
     except Exception as e:  # noqa: BLE001 - every failure is recorded on the run
         msg = str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e}"
         con.execute("UPDATE runs SET status='failed', finished=?, error=? WHERE id=?", (time.time(), msg, run_id))
@@ -1005,8 +1015,9 @@ def cmd_review(cfg, args):
 
 
 def cmd_tell(cfg, args):
-    """Reply to the reviewer about its review ("fix the second nit too"): a follow-up run on
-    the same head that starts from the earlier fix commits and redoes the review outputs."""
+    """Tell or ask the reviewer about its review ("fix the second nit too", "why is this safe?"):
+    a follow-up run on the same head that starts from the earlier fix commits, answers in
+    `reply`, and redoes the review outputs where the message changes them."""
     con = db()
     n = args.pr
     r = require_done(con, n)
@@ -1023,7 +1034,7 @@ def cmd_tell(cfg, args):
             os.unlink(f.name)
         else:
             with contextlib.suppress(EOFError):
-                msg = input(f"Tell the reviewer about #{n} (blank cancels): ").strip()
+                msg = input(f"Tell or ask the reviewer about #{n} (blank cancels): ").strip()
     if not msg:
         print("Nothing sent.")
         return
@@ -1057,6 +1068,14 @@ def latest_run(con, n: int):
 
 def patches_of(r) -> list[Path]:
     return sorted((Path(r["dir"]) / "out/patches").glob("*.patch")) if r and r["dir"] else []
+
+
+def thread(con, n: int, sha: str, upto: int | None = None) -> list[sqlite3.Row]:
+    """Finished follow-ups on this head that carried a message from you, oldest first."""
+    return con.execute(
+        "SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' AND note IS NOT NULL AND id<=? ORDER BY id",
+        (n, sha, upto if upto is not None else 1 << 62),
+    ).fetchall()
 
 
 def bundle_of(r) -> Path | None:
@@ -1209,7 +1228,7 @@ def cmd_ls(cfg, args):
         print(f"{lead}{paint(vpad(step, sw), GROUP[g][3])}  {title}")
 
 
-UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell reviewer  R resolve conflicts\n"
+UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell/ask reviewer  R resolve conflicts\n"
            "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (push+approve+merge)\n"
            "^r refresh  ? layout  q quit")
 
@@ -1402,6 +1421,17 @@ def require_done(con, n: int):
     return r
 
 
+def conversation(con, n: int, r) -> list[str]:
+    """Markdown for your messages on this head and the reviewer's replies, oldest first."""
+    out = []
+    for x in thread(con, n, r["sha"], upto=r["id"]):
+        prefix = "resolve the conflicts with main: " if x["kind"] == "resolve" else ""
+        out += ["> **You:** " + prefix + "\n> ".join(x["note"].splitlines()), ""]
+        if rep := json.loads(x["result"]).get("reply"):
+            out += ["**Reviewer:** " + rep.strip(), ""]
+    return out
+
+
 def cmd_show(cfg, args):
     con = db()
     r = latest_done(con, args.pr)
@@ -1434,8 +1464,7 @@ def cmd_show(cfg, args):
             + (f" ({r['acted']})" if r["acted"] else ""),
             "",
             *(["> **You:** resolve the conflicts with main", ""] if r["kind"] == "resolve" and not r["note"] else []),
-            *(["> **You:** " + ("resolve the conflicts with main: " if r["kind"] == "resolve" else "")
-               + "\n> ".join(r["note"].splitlines()), ""] if r["note"] else []),
+            *conversation(con, args.pr, r),
             res["summary"],
             "",
         ]
@@ -1800,9 +1829,10 @@ def main():
     s.add_argument("--comment", action="store_true", help="show only the draft author comment")
     s.add_argument("--color", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--width", type=int, help=argparse.SUPPRESS)
-    s = sub.add_parser("tell", help="reply to the reviewer about its review (e.g. 'fix the second nit too'); runs a follow-up")
+    s = sub.add_parser("tell", help="tell or ask the reviewer about its review ('fix the second nit too', "
+                       "'why is this safe?'); runs a follow-up that answers")
     s.add_argument("pr", type=int)
-    s.add_argument("message", nargs="*", help="what to tell it (prompted for when omitted)")
+    s.add_argument("message", nargs="*", help="what to tell or ask it (prompted for when omitted)")
     s.add_argument("-e", "--edit", action="store_true", help="write the message in $EDITOR")
     s = sub.add_parser("resolve", help="have the reviewer merge main into the PR and resolve the conflicts")
     s.add_argument("pr", type=int)

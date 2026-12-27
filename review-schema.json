@@ -27,6 +27,10 @@
       "type": "integer",
       "description": "Number of commits written to /out/patches."
     },
+    "reply": {
+      "type": "string",
+      "description": "Follow-ups only: your direct answer to the maintainer's message (answer questions, say what you did about instructions). Empty on a first review."
+    },
     "author_comment": {
       "type": "string",
       "description": "Markdown review body for the PR author covering only owner=author findings; empty when there are none."

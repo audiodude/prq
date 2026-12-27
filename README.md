@@ -74,7 +74,7 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | Key | Action |
 |---|---|
 | `enter` / `d` / `c` | full review / fix patches / draft author comment |
-| `o` / `l` | open the PR diff in the browser / run log |
+| `o` / `l` | open the PR in the browser / run log |
 | `p` | push the fix commits to the contributor's branch |
 | `s` / `e` | send the draft as a "request changes" review / edit it first |
 | `b` | bingo: push the fix commits (if any), approve and merge, with one confirmation |

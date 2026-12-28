@@ -1118,8 +1118,15 @@ def latest_run(con, n: int):
     return con.execute("SELECT * FROM runs WHERE pr=? ORDER BY id DESC LIMIT 1", (n,)).fetchone()
 
 
+def own_dir(r) -> Path | None:
+    """The run's output dir if the run made it. After a push, the pushed head is recorded as a
+    run sharing the old run's dir: those fixes are already in its head, not on top of it."""
+    return Path(r["dir"]) if r and r["dir"] and Path(r["dir"]).name.endswith(f"-{r['id']}") else None
+
+
 def patches_of(r) -> list[Path]:
-    return sorted((Path(r["dir"]) / "out/patches").glob("*.patch")) if r and r["dir"] else []
+    d = own_dir(r)
+    return sorted((d / "out/patches").glob("*.patch")) if d else []
 
 
 def thread(con, n: int, sha: str, upto: int | None = None) -> list[sqlite3.Row]:
@@ -1169,7 +1176,7 @@ def save_ci_logs(cfg, view: dict, dest: Path) -> list[str]:
 
 def bundle_of(r) -> Path | None:
     """A `prq resolve` run's fixes: a git bundle, since they include a merge commit."""
-    b = Path(r["dir"]) / "out/fixes.bundle" if r and r["dir"] else None
+    b = d / "out/fixes.bundle" if (d := own_dir(r)) else None
     return b if b and b.exists() else None
 
 
@@ -1247,11 +1254,12 @@ def review_step(con, p) -> tuple[str, str]:
         what = ({"resolve": "resolve", "ci": "CI fix"}.get(r["kind"]) or
                 ("follow-up" if r["note"] else "re-review" if done else "review"))
         return "reviewing", live_step(con, r, what)
+    if r and r["status"] == "failed" and r["sha"] == head:  # newest run; covers failed follow-ups too
+        what = ({"resolve": "resolve", "ci": "CI fix"}.get(r["kind"]) or
+                ("follow-up" if r["note"] else "re-review" if done else "review"))
+        return "failed", f"{what} failed: {(r['error'] or '?').splitlines()[0][:40]}"
     if not (done and done["sha"] == head):
-        what = "re-review" if done else "review"
-        if r and r["status"] == "failed" and r["sha"] == head:
-            return "failed", f"{what} failed: {(r['error'] or '').splitlines()[0][:40] if r['error'] else '?'}"
-        return "reviewing", f"{what} not queued yet"
+        return "reviewing", f"{'re-review' if done else 'review'} not queued yet"
     mine, mine_at_head = p["my_review"], p["my_review_sha"] == head
     if done["acted"] == "merge-queued":
         return "queued", "in merge queue"

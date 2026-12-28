@@ -1211,7 +1211,7 @@ GROUPS = [
     ("failed", "REVIEW FAILED", "failed", "31"),
     ("reviewing", "REVIEWING", "reviewing", "34"),
     ("waiting", "WAITING ON AUTHOR", "waiting", "2"),
-    ("queued", "MERGING", "merging", "2"),
+    ("queued", "MERGING", "merging", "2;32"),
     ("hold", "ON HOLD", "on hold", "2"),
     ("skipped", "NOT REVIEWED (maintainer, bot or draft)", "skipped", "2"),
 ]

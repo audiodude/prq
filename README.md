@@ -77,7 +77,7 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `o` / `l` | open the PR in the browser / run log |
 | `p` | push the fix commits to the contributor's branch |
 | `s` / `e` | send the draft as a "request changes" review / edit it first |
-| `b` | bingo: push the fix commits (if any), approve and merge, with one confirmation |
+| `b` | bingo: get the reviewed commit merged without you (see below) |
 | `a` / `m` | approve / approve and merge (or enqueue, if the branch has a merge queue). If required checks are still running, the poller merges once they pass |
 | `r` | re-review at the current head |
 | `R` | resolve conflicts: the reviewer merges main into the PR in its sandbox, resolves the conflicts and re-runs the affected checks. The merge (plus any earlier fixes) comes back as a git bundle, pushed as a fast-forward by `p` or `b`. `prq resolve N "extra instructions"` adds guidance |
@@ -87,6 +87,8 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `?` | switch the preview layout |
 
 Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `resolve`, `fixci`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
+
+**Bingo (`b`, `prq bingo N`):** one confirmation, then prq works the reviewed commit through to merged on its own: it pushes unpushed fixes, has the reviewer resolve conflicts with main, has it fix failing CI (then re-runs the failed jobs once, in case of a flake), approves, and merges or adds it to the merge queue, re-queuing it if it drops out. The poller carries it on between steps, and the PR is listed under BINGO with what it's doing. Corrective steps and errors count as attempts (`bingo_max_attempts`, with exponential backoff after errors). It stops, lists the PR under BINGO STOPPED and notifies you when it needs you: the author pushed, the PR got held or closed, the reviewer couldn't resolve or fix something, or the attempts or `bingo_max_hours` ran out. `b` again restarts it; `prq bingo N --cancel` stops it.
 
 **Holding a PR:** label it `on-hold` on GitHub. It's listed under ON HOLD (even if it also conflicts with main; the conflict is noted on its line and doesn't notify) and `prq approve --merge` refuses it. Remove the label to release it.
 
@@ -110,6 +112,8 @@ Every action that touches GitHub asks for confirmation. The same actions are sub
 | `memory` / `cpus` | `8g` / `4` | sandbox limits |
 | `notify` | `true` | desktop notification when a review finishes |
 | `hold_label` | `on-hold` | label that marks a PR as on hold |
+| `bingo_max_attempts` | `5` | corrective steps and errors a bingo tolerates before it stops |
+| `bingo_max_hours` | `24` | how long a bingo keeps trying |
 
 ## Using it on another repo
 

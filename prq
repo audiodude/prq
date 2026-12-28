@@ -62,6 +62,10 @@ DEFAULTS = {
     "notify": True,
     # PRs with this GitHub label are listed under ON HOLD and `prq approve --merge` refuses them.
     "hold_label": "on-hold",
+    # bingo: corrective steps (agent runs, CI re-runs, re-queues, retries after errors) before it
+    # gives up, and how long it keeps trying overall.
+    "bingo_max_attempts": 5,
+    "bingo_max_hours": 24,
 }
 
 VERDICT_SHORT = {
@@ -132,6 +136,9 @@ def db() -> sqlite3.Connection:
             status TEXT, created REAL, started REAL, finished REAL, dir TEXT,
             verdict TEXT, summary TEXT, result TEXT, error TEXT, acted TEXT);
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT, t REAL);
+        CREATE TABLE IF NOT EXISTS bingo(
+            pr INTEGER PRIMARY KEY, sha TEXT, started REAL, attempts INT, next_at REAL,
+            state TEXT, stopped TEXT, updated REAL, rerun_sha TEXT);
         """
     )
     cols = {r["name"] for r in con.execute("PRAGMA table_info(prs)")}
@@ -422,7 +429,8 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
         conflicts = {"CONFLICTING": 1, "MERGEABLE": 0}.get(p.get("mergeable"))
         old = con.execute("SELECT conflicts FROM prs WHERE number=?", (p["number"],)).fetchone()
         held = int(any(lb["name"] == cfg["hold_label"] for lb in p.get("labels") or []))
-        if eligible and not held and conflicts == 1 and old and old["conflicts"] == 0:
+        if (eligible and not held and conflicts == 1 and old and old["conflicts"] == 0
+                and not bingo_of(con, p["number"])):  # a bingo resolves it on its own
             log(f"#{p['number']}: now conflicts with {p['baseRefName']}")
             notify(cfg, f"PR #{p['number']}: merge conflict", f"{p['title']} now conflicts with {p['baseRefName']}.")
         con.execute(
@@ -456,6 +464,7 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
     marks = ",".join("?" * len(seen)) or "NULL"
     con.execute(f"UPDATE prs SET open=0 WHERE number NOT IN ({marks})", seen)
     con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr NOT IN ({marks})", seen)
+    con.execute(f"DELETE FROM bingo WHERE stopped IS NOT NULL AND pr NOT IN ({marks})", seen)
     sync_merge_queue(cfg, con)
     merge_when_green(cfg, con)
     con.execute("INSERT OR REPLACE INTO meta VALUES('synced', '', ?)", (time.time(),))
@@ -493,7 +502,7 @@ def sync_merge_queue(cfg, con):
             if done:
                 con.execute("UPDATE runs SET acted='dequeued' WHERE id=?", (done["id"],))
             log(f"#{n}: dropped from the merge queue")
-            if p["eligible"]:
+            if p["eligible"] and not bingo_of(con, n):  # a bingo re-queues it on its own
                 notify(cfg, f"PR #{n}: dropped from merge queue", "Check the merge group CI; `m` re-queues it.", "critical")
 
 
@@ -503,6 +512,8 @@ def merge_when_green(cfg, con):
         n, done = p["number"], latest_done(con, p["number"])
         if not done or done["acted"] != "merge-pending" or done["sha"] != p["head_sha"]:
             continue  # a new push leaves the reviewed head; the PR goes back through review
+        if bingo_of(con, n):
+            continue  # bingo merges it, and fixes failing CI instead of just reporting it
         if p["conflicts"]:
             continue  # listed under CONFLICTS; it can't merge until the author resolves them
         if p["held"]:
@@ -826,6 +837,8 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
 def review(cfg, image: str, run_id: int):
     con = db()
     r = con.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+    if r["status"] != "queued":  # superseded while it waited for a free slot
+        return
     pr = con.execute("SELECT * FROM prs WHERE number=?", (r["pr"],)).fetchone()
     n, sha = r["pr"], r["sha"]
     name = f"prq-{n}-{sha[:8]}"
@@ -985,12 +998,25 @@ def drain(cfg, con, only: list[int] | None = None):
         c.close()
         return "  ".join(p for p in parts if p)
 
+    # Bingos advance whenever a review finishes (a resolution or CI fix to push) and every
+    # 5 minutes (CI, the merge queue), so a long batch doesn't stall them.
     with concurrent.futures.ThreadPoolExecutor(cfg["concurrency"]) as pool, status_line(render):
-        while ids := [r["id"] for r in con.execute(
-            "SELECT runs.id FROM runs JOIN prs ON prs.number=runs.pr "
-            f"WHERE status='queued' AND prs.open=1{filt} ORDER BY runs.id"
-        )]:
-            list(pool.map(lambda rid: review(cfg, image, rid), ids))
+        futs: dict[int, concurrent.futures.Future] = {}
+        while True:
+            for (rid,) in con.execute(
+                "SELECT runs.id FROM runs JOIN prs ON prs.number=runs.pr "
+                f"WHERE status='queued' AND prs.open=1{filt} ORDER BY runs.id"
+            ).fetchall():
+                if rid not in futs:
+                    futs[rid] = pool.submit(review, cfg, image, rid)
+            if not futs:
+                break
+            finished, _ = concurrent.futures.wait(futs.values(), timeout=300,
+                                                  return_when=concurrent.futures.FIRST_COMPLETED)
+            for rid in [k for k, f in futs.items() if f in finished]:
+                futs.pop(rid).result()
+            if only is None:
+                advance_bingos(cfg, con)
 
 
 def cmd_poll(cfg, args):
@@ -1004,6 +1030,7 @@ def cmd_poll(cfg, args):
             if enqueue(cfg, con, pr["number"], pr["head_sha"]):
                 log(f"#{pr['number']} {pr['head_sha'][:8]}: queued ({pr['author']}: {pr['title']})")
         if not args.no_review:
+            advance_bingos(cfg, con)
             drain(cfg, con)
 
 
@@ -1016,7 +1043,7 @@ def cmd_sync(cfg, args):
         queued = [pr for pr in sync_prs(cfg, con) if enqueue(cfg, con, pr["number"], pr["head_sha"])]
     for pr in queued:
         log(f"#{pr['number']} {pr['head_sha'][:8]}: queued ({pr['author']}: {pr['title']})")
-    if queued:
+    if queued or con.execute("SELECT 1 FROM bingo WHERE stopped IS NULL").fetchone():
         run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
 
 
@@ -1212,11 +1239,13 @@ GROUPS = [
     ("send", "SEND BACK", "send back", "35"),
     ("updated", "AUTHOR PUSHED SINCE YOUR REVIEW", "updated", "36"),
     ("close", "CLOSE?", "close?", "31"),
+    ("bingostop", "BINGO STOPPED: NEEDS YOU", "bingo stop", "31"),
     ("conflicts", "CONFLICTS WITH MAIN", "conflicts", "31"),
     ("dequeued", "DROPPED FROM MERGE QUEUE", "dequeued", "31"),
     ("blocked", "REQUIRED CHECKS FAILED", "ci failed", "31"),
     ("failed", "REVIEW FAILED", "failed", "31"),
     ("reviewing", "REVIEWING", "reviewing", "34"),
+    ("bingo", "BINGO (merging on its own)", "bingo", "96"),
     ("waiting", "WAITING ON AUTHOR", "waiting", "2"),
     ("queued", "MERGING", "merging", "2;32"),
     ("hold", "ON HOLD", "on hold", "2"),
@@ -1233,6 +1262,13 @@ def triage(con, p) -> tuple[str, str]:
     """(group, next step) for an open PR."""
     if not p["eligible"]:
         return "skipped", "draft" if p["draft"] else "skipped"
+    b = con.execute("SELECT * FROM bingo WHERE pr=?", (p["number"],)).fetchone()
+    if b and not b["stopped"]:
+        r = latest_run(con, p["number"])
+        tries = f" · attempt {b['attempts']}" if b["attempts"] else ""
+        if r and r["status"] in ("queued", "running"):
+            return "bingo", live_step(con, r, run_what(r)) + tries
+        return "bingo", (b["state"] or "starting") + tries
     if p["queue_pos"]:  # merging outranks everything, however it got queued
         return "queued", f"in merge queue (position {p['queue_pos']})"
     group, step = review_step(con, p)
@@ -1240,6 +1276,9 @@ def triage(con, p) -> tuple[str, str]:
     # outranks conflicts: they get fixed when the hold lifts, so they're only noted.
     if p["held"] and group not in ("queued", "reviewing"):
         return "hold", step + (f" · conflicts with {p['base_ref']}" if p["conflicts"] else "")
+    # A stopped bingo stays listed until something happens on the PR (a run finishes, a push).
+    if b and not con.execute("SELECT 1 FROM runs WHERE pr=? AND finished>?", (p["number"], b["updated"])).fetchone():
+        return "bingostop", f"bingo stopped: {b['stopped']}"
     done = latest_done(con, p["number"])
     resolved = done and done["sha"] == p["head_sha"] and done["acted"] != "pushed" and bundle_of(done)
     if p["conflicts"] and not resolved and group in ("merge", "push", "updated", "dequeued", "blocked", "queued"):
@@ -1330,7 +1369,7 @@ def cmd_ls(cfg, args):
 
 UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell/ask reviewer\n"
            "R resolve conflicts  f fix failing CI\n"
-           "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (push+approve+merge)\n"
+           "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (get it merged on its own)\n"
            "^r refresh  ? layout  q quit")
 
 
@@ -1678,6 +1717,7 @@ def cmd_send(cfg, args):
     print(body)
     if not confirm(f"\nPost this as a 'request changes' review on #{args.pr}?", args.yes):
         return
+    con.execute("DELETE FROM bingo WHERE pr=?", (args.pr,))
     with step(f"Posting the review on #{args.pr}"):
         run("gh", "pr", "review", str(args.pr), "-R", cfg["repo"], "--request-changes", "--body", body)
         con.execute("UPDATE runs SET acted='sent' WHERE id=?", (r["id"],))
@@ -1724,42 +1764,242 @@ def refuse_unmergeable(cfg, n: int, pv: dict, resolving=False, just_pushed=False
         raise Fail(f"#{n} conflicts with {pv['baseRefName']}; `R` resolves it (`prq resolve {n}`)")
 
 
+# --- bingo ----------------------------------------------------------------
+# `b`: get the reviewed commit merged without me. Each pass (the poller's, plus one in the
+# foreground when you press `b`) takes the next step: push unpushed fixes, resolve conflicts,
+# fix failing CI, approve, merge. Corrective steps (agent runs, CI re-runs, re-queues) and
+# errors count as attempts, capped by bingo_max_attempts; errors back off exponentially.
+# It stops and notifies you when it needs a decision: the author pushed, the PR got held,
+# the reviewer couldn't resolve or fix something, or the attempts ran out.
+
+
+class BingoStop(Exception):
+    pass
+
+
+def bingo_of(con, n: int):
+    """#n's active bingo, if any."""
+    return con.execute("SELECT * FROM bingo WHERE pr=? AND stopped IS NULL", (n,)).fetchone()
+
+
+def bingo_set(con, n: int, **kw):
+    kw["updated"] = time.time()
+    con.execute(f"UPDATE bingo SET {', '.join(f'{k}=?' for k in kw)} WHERE pr=?", (*kw.values(), n))
+
+
+@contextlib.contextmanager
+def bingo_lock(wait: bool):
+    """One process advances bingos at a time (the poller, `prq bingo`), so nothing is pushed twice."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "bingo.lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def bingo_attempt(cfg, con, n: int, what: str):
+    """Count a corrective step against the cap; stop when it's used up."""
+    b = bingo_of(con, n)
+    if b["attempts"] >= cfg["bingo_max_attempts"]:
+        raise BingoStop(f"gave up after {plural(b['attempts'], 'attempt')}; next would have been: {what}")
+    bingo_set(con, n, attempts=b["attempts"] + 1)
+    log(f"#{n}: bingo attempt {b['attempts'] + 1}/{cfg['bingo_max_attempts']}: {what}")
+
+
+def run_what(r) -> str:
+    return {"resolve": "conflict resolution", "ci": "CI fix"}.get(r["kind"]) or ("follow-up" if r["note"] else "review")
+
+
+def is_ancestor(cfg, a: str, b: str) -> bool:
+    return subprocess.run(["git", "-C", cfg["checkout"], "merge-base", "--is-ancestor", a, b],
+                          capture_output=True).returncode == 0
+
+
+def rerun_failed(cfg, n: int):
+    view = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "statusCheckRollup")
+    ids = {m[1] for c in failed_checks(view)
+           if (m := re.search(r"/actions/runs/(\d+)", c.get("detailsUrl") or c.get("targetUrl") or ""))}
+    if not ids:
+        raise BingoStop("the failed checks aren't GitHub Actions runs, so they can't be re-run")
+    for rid in sorted(ids):
+        run("gh", "run", "rerun", rid, "--failed", "-R", cfg["repo"])
+
+
+def bingo_step(cfg, con, b) -> tuple[str, str]:
+    """Take the next step towards merging; (kind, what's happening). kind: 'acted' (go on now),
+    'lag' (GitHub catching up; go on shortly), 'wait' (next pass), 'done' (merged)."""
+    n = b["pr"]
+    live = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,state,mergeable,labels,baseRefName")
+    if live["state"] == "MERGED":
+        return "done", "merged"
+    if live["state"] != "OPEN":
+        raise BingoStop("the PR was closed")
+    if any(lb["name"] == cfg["hold_label"] for lb in live["labels"]):
+        raise BingoStop(f"labelled {cfg['hold_label']}")
+    head, base = live["headRefOid"], live["baseRefName"]
+    if head != b["sha"]:
+        if is_ancestor(cfg, head, b["sha"]):  # our push hasn't reached the PR yet
+            return "lag", f"waiting for GitHub to see {b['sha'][:8]}"
+        raise BingoStop(f"the author pushed {head[:8]}; review it, then b again")
+
+    r = latest_run(con, n)
+    if r and r["status"] in ("queued", "running"):
+        return "wait", f"{run_what(r)} {r['status']}"
+    if r and r["status"] == "failed" and r["sha"] == head:
+        bingo_attempt(cfg, con, n, f"retry the failed {run_what(r)}")
+        enqueue(cfg, con, n, head, force=True, note=r["note"], kind=r["kind"])
+        return "wait", f"retrying the {run_what(r)}"
+    done = latest_done(con, n)
+    if not done or done["sha"] != head:
+        enqueue(cfg, con, n, head)  # normally the poller has already queued it
+        return "wait", "waiting for the review"
+    p = con.execute("SELECT * FROM prs WHERE number=?", (n,)).fetchone()
+    if p["queue_pos"] or done["acted"] == "merge-queued":
+        return "wait", "in the merge queue" + (f" (position {p['queue_pos']})" if p["queue_pos"] else "")
+
+    if k := pending_fixes(done):
+        cmd_push(cfg, argparse.Namespace(pr=n, yes=True))
+        bingo_set(con, n, sha=require_done(con, n)["sha"])
+        return "acted", f"pushed {plural(k, 'commit')}"
+    if live["mergeable"] == "UNKNOWN":
+        return "lag", "waiting for GitHub to check for conflicts"
+    asked_for = {x["kind"] for x in thread(con, n, head)}
+    if live["mergeable"] == "CONFLICTING":
+        if "resolve" in asked_for:  # a resolution would have been pushed, moving the head
+            raise BingoStop(f"the reviewer couldn't resolve the conflicts with {base}; see its reply")
+        bingo_attempt(cfg, con, n, f"resolve the conflicts with {base}")
+        enqueue(cfg, con, n, head, force=True, kind="resolve")
+        return "wait", f"resolving conflicts with {base}"
+
+    failed, pending = required_checks(cfg, n)
+    if failed:
+        if "ci" not in asked_for:
+            bingo_attempt(cfg, con, n, f"fix the failing CI ({', '.join(failed)})")
+            enqueue(cfg, con, n, head, force=True, kind="ci")
+            return "wait", f"fixing CI ({', '.join(failed)})"
+        if b["rerun_sha"] != head:  # the reviewer found nothing to fix: maybe a flake
+            bingo_attempt(cfg, con, n, "re-run the failed CI jobs")
+            rerun_failed(cfg, n)
+            bingo_set(con, n, rerun_sha=head)
+            return "wait", "re-running the failed CI jobs"
+        raise BingoStop(f"CI still fails ({', '.join(failed)}) after a fix attempt and a re-run; see the reviewer's reply")
+    if pending:
+        return "wait", f"waiting for CI ({', '.join(pending)})"
+
+    sync_my_review(cfg, con, n)
+    p = con.execute("SELECT * FROM prs WHERE number=?", (n,)).fetchone()
+    if not (p["my_review"] == "APPROVED" and p["my_review_sha"] == head):
+        run("gh", "pr", "review", str(n), "-R", cfg["repo"], "--approve")
+        con.execute("UPDATE runs SET acted='approved' WHERE id=?", (done["id"],))
+        sync_my_review(cfg, con, n)
+        return "acted", f"approved {head[:8]}"
+    if done["acted"] == "dequeued":
+        bingo_attempt(cfg, con, n, "re-queue after it left the merge queue")
+    acted, detail = merge(cfg, n)
+    con.execute("UPDATE runs SET acted=? WHERE id=?", (acted, done["id"]))
+    if acted == "merged":
+        return "done", "merged"
+    return "wait", "in the merge queue" if acted == "merge-queued" else "waiting for CI"
+
+
+def advance_bingo(cfg, con, n: int):
+    for _ in range(25):  # fast steps (push, approve, merge) chain within one pass; lag waits ~3 s a go
+        b = bingo_of(con, n)
+        if not b:
+            return
+        try:
+            if time.time() - b["started"] > cfg["bingo_max_hours"] * 3600:
+                raise BingoStop(f"not merged after {cfg['bingo_max_hours']}h")
+            kind, text = bingo_step(cfg, con, b)
+        except BingoStop as e:
+            bingo_set(con, n, stopped=str(e), state=str(e))
+            log(f"#{n}: bingo stopped: {e}")
+            notify(cfg, f"PR #{n}: bingo needs you", str(e), "critical")
+            return
+        except Fail as e:
+            b = bingo_of(con, n)
+            if b["attempts"] >= cfg["bingo_max_attempts"]:
+                bingo_set(con, n, stopped=f"gave up: {e}", state="gave up")
+                log(f"#{n}: bingo gave up: {e}")
+                notify(cfg, f"PR #{n}: bingo gave up", str(e)[:300], "critical")
+                return
+            delay = min(60 * 2 ** b["attempts"], 1800)
+            first = str(e).splitlines()[0][:100]
+            bingo_set(con, n, attempts=b["attempts"] + 1, next_at=time.time() + delay,
+                      state=f"retrying in {fmt_dur(delay)} after: {first}")
+            log(f"#{n}: bingo error (attempt {b['attempts'] + 1}/{cfg['bingo_max_attempts']}), "
+                f"retrying in {fmt_dur(delay)}: {e}")
+            return
+        if kind == "done":
+            con.execute("DELETE FROM bingo WHERE pr=?", (n,))
+            log(f"#{n}: bingo: merged")
+            notify(cfg, f"PR #{n}: merged", "bingo got it merged")
+            return
+        bingo_set(con, n, state=text)
+        if kind == "lag":
+            time.sleep(3)
+        elif kind != "acted":
+            return
+
+
+def advance_bingos(cfg, con, only: list[int] | None = None, wait=False):
+    with bingo_lock(wait) as got:
+        if not got:
+            return
+        for b in con.execute("SELECT * FROM bingo WHERE stopped IS NULL ORDER BY pr").fetchall():
+            if (only is None or b["pr"] in only) and time.time() >= (b["next_at"] or 0):
+                advance_bingo(cfg, con, b["pr"])
+
+
 def cmd_bingo(cfg, args):
-    """Push the fixes (if any), approve, and merge, behind one confirmation."""
+    """Get the reviewed commit merged without you: push fixes, resolve conflicts, fix CI,
+    approve and merge, retrying with backoff. One confirmation; the poller carries it on."""
     con = db()
     n = args.pr
-    r = require_done(con, n)
-    bundle = None if r["acted"] == "pushed" else bundle_of(r)
-    patches = [] if r["acted"] == "pushed" or bundle else patches_of(r)
-    # Refuse up front what approve --merge would refuse, so nothing gets pushed for a merge that can't happen.
+    if args.cancel:
+        if not con.execute("DELETE FROM bingo WHERE pr=?", (n,)).rowcount:
+            raise Fail(f"#{n} has no bingo")
+        print(f"#{n}: bingo cancelled.")
+        return
     with step(f"Checking #{n} on GitHub"):
-        pv = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,labels,mergeable,baseRefName")
-    if pv["headRefOid"] != r["sha"]:
-        raise Fail(f"#{n} moved to {pv['headRefOid'][:8]} since the review of {r['sha'][:8]}; wait for the re-review")
-    refuse_unmergeable(cfg, n, pv, resolving=bool(bundle))
+        live = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,state,labels")
+    if live["state"] != "OPEN":
+        raise Fail(f"#{n} is {live['state'].lower()}")
+    if any(lb["name"] == cfg["hold_label"] for lb in live["labels"]):
+        raise Fail(f"#{n} is labelled {cfg['hold_label']}; remove the label to merge it")
+    head = live["headRefOid"]
+    r = latest_done(con, n)
+    if not r or r["sha"] != head:
+        raise Fail(f"#{n}'s head {head[:8]} isn't reviewed yet; bingo merges reviewed commits")
+    bundle = bundle_of(r)
     if bundle:
         for s in run("git", "-C", cfg["checkout"], "log", "--reverse", "--format=%s", *fix_range(r, fetch_bundle(cfg, n, r))).splitlines():
             print(f"  - {s}")
-    for p in patches:
+    for p in [] if bundle else patches_of(r):
         # format-patch folds long subjects onto indented continuation lines.
         m = re.search(r"^Subject: (?:\[PATCH[^\]]*\] )?(.*(?:\n[ \t].*)*)", Path(p).read_text(), re.M)
         print(f"  - {' '.join(m[1].split()) if m else Path(p).name}")
     nfix = pending_fixes(r)
-    what = f"Push {plural(nfix, 'fix commit')}, approve" if nfix else "Approve"
-    if not confirm(f"{what} and merge #{n}?", args.yes):
+    print(f"Bingo {'pushes ' + plural(nfix, 'fix commit') + ', ' if nfix else ''}resolves conflicts, fixes failing CI, "
+          f"approves and merges #{n} on its own, retrying up to {cfg['bingo_max_attempts']} times. It stops and "
+          "notifies you if the author pushes or it gets stuck.")
+    if not confirm(f"Bingo #{n}?", args.yes):
         return
-    if nfix:
-        cmd_push(cfg, argparse.Namespace(pr=n, yes=True))
-        new = require_done(con, n)["sha"]
-        # GitHub's PR head lags a push by a few seconds; approving before it catches up would approve the old head.
-        with step(f"Waiting for GitHub to see {new[:8]}"):
-            for _ in range(30):
-                if gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid")["headRefOid"] == new:
-                    break
-                time.sleep(2)
-            else:
-                raise Fail(f"#{n}: GitHub still shows the old head after 60s; `prq approve {n} --merge` finishes")
-    cmd_approve(cfg, argparse.Namespace(pr=n, merge=True, yes=True, just_pushed=bool(nfix)))
+    now = time.time()
+    con.execute("INSERT OR REPLACE INTO bingo(pr, sha, started, attempts, next_at, state, stopped, updated, rerun_sha)"
+                " VALUES(?,?,?,0,0,'starting',NULL,?,NULL)", (n, head, now, now))
+    advance_bingos(cfg, con, only=[n], wait=True)
+    b = con.execute("SELECT * FROM bingo WHERE pr=?", (n,)).fetchone()
+    if not b:
+        print(f"#{n}: merged.")
+    elif b["stopped"]:
+        raise Fail(f"#{n}: bingo stopped: {b['stopped']}")
+    else:
+        print(f"#{n}: {b['state']}. prq carries on in the background; it's under BINGO in the list.")
+        run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
 
 
 CHECK_FAILED = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -1957,9 +2197,11 @@ def main():
     s.add_argument("pr", type=int)
     s.add_argument("--merge", action="store_true")
     s.add_argument("-y", "--yes", action="store_true")
-    s = sub.add_parser("bingo", help="push the fix commits (if any), approve and merge, with one confirmation")
+    s = sub.add_parser("bingo", help="get the reviewed commit merged on its own: push fixes, resolve conflicts, "
+                       "fix CI, approve, merge, with retries")
     s.add_argument("pr", type=int)
     s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--cancel", action="store_true", help="stop an active bingo")
     sub.add_parser("log", help="show logs of the latest run").add_argument("pr", type=int)
     sub.add_parser("open", help="open the PR in the browser").add_argument("pr", type=int)
     sub.add_parser("setup", help="install the services and timer, build the sandbox image").add_argument(

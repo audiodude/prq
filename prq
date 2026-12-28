@@ -137,7 +137,7 @@ def db() -> sqlite3.Connection:
     cols = {r["name"] for r in con.execute("PRAGMA table_info(prs)")}
     # INTEGER matters for held: a TEXT column would store 0 as the truthy string "0".
     for col, typ in (("my_review", "TEXT"), ("my_review_sha", "TEXT"), ("my_review_key", "TEXT"), ("held", "INTEGER"),
-                     ("conflicts", "INTEGER")):
+                     ("conflicts", "INTEGER"), ("queue_pos", "INTEGER")):
         if col not in cols:
             con.execute(f"ALTER TABLE prs ADD COLUMN {col} {typ}")
     run_cols = {r["name"] for r in con.execute("PRAGMA table_info(runs)")}
@@ -456,19 +456,32 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
     marks = ",".join("?" * len(seen)) or "NULL"
     con.execute(f"UPDATE prs SET open=0 WHERE number NOT IN ({marks})", seen)
     con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr NOT IN ({marks})", seen)
-    check_merge_queue(cfg, con)
+    sync_merge_queue(cfg, con)
     merge_when_green(cfg, con)
     con.execute("INSERT OR REPLACE INTO meta VALUES('synced', '', ?)", (time.time(),))
     return con.execute("SELECT * FROM prs WHERE open=1 AND eligible=1 ORDER BY number").fetchall()
 
 
-def check_merge_queue(cfg, con):
-    """Flag PRs prq put in the merge queue that left it without merging (CI failed on
-    the merge group, a conflict, or someone removed them)."""
+def sync_merge_queue(cfg, con):
+    """Record each open PR's merge queue position, however it got there (prq, the GitHub UI),
+    and flag PRs that left the queue without merging (CI failed on the merge group, a
+    conflict, or someone removed them)."""
     owner, name = cfg["repo"].split("/")
-    for p in con.execute("SELECT number FROM prs WHERE open=1").fetchall():
-        done = latest_done(con, p["number"])
-        if not done or done["acted"] != "merge-queued":
+    pos = {}
+    for (base,) in con.execute("SELECT DISTINCT base_ref FROM prs WHERE open=1").fetchall():
+        queue = gh_json(
+            "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-f", f"branch={base}", "-f",
+            "query=query($owner:String!,$name:String!,$branch:String!){repository(owner:$owner,name:$name)"
+            "{mergeQueue(branch:$branch){entries(first:100){nodes{position pullRequest{number}}}}}}",
+        )["data"]["repository"]["mergeQueue"]  # null: the branch has no merge queue
+        for e in (queue or {"entries": {"nodes": []}})["entries"]["nodes"]:
+            if e["pullRequest"]:
+                pos[e["pullRequest"]["number"]] = e["position"]
+    for p in con.execute("SELECT number, eligible, queue_pos FROM prs WHERE open=1").fetchall():
+        n = p["number"]
+        con.execute("UPDATE prs SET queue_pos=? WHERE number=?", (pos.get(n), n))
+        done = latest_done(con, n)
+        if n in pos or (p["queue_pos"] is None and not (done and done["acted"] == "merge-queued")):
             continue
         pr = gh_json(
             "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={p['number']}", "-f",
@@ -477,9 +490,11 @@ def check_merge_queue(cfg, con):
         )["data"]["repository"]["pullRequest"]
         # Merged/closed between `pr list` and here: the next sync drops it from the list.
         if pr["state"] == "OPEN" and not pr["isInMergeQueue"]:
-            con.execute("UPDATE runs SET acted='dequeued' WHERE id=?", (done["id"],))
-            log(f"#{p['number']}: dropped from the merge queue")
-            notify(cfg, f"PR #{p['number']}: dropped from merge queue", "Check the merge group CI; `m` re-queues it.", "critical")
+            if done:
+                con.execute("UPDATE runs SET acted='dequeued' WHERE id=?", (done["id"],))
+            log(f"#{n}: dropped from the merge queue")
+            if p["eligible"]:
+                notify(cfg, f"PR #{n}: dropped from merge queue", "Check the merge group CI; `m` re-queues it.", "critical")
 
 
 def merge_when_green(cfg, con):
@@ -654,8 +669,8 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         run("git", "-C", co, "update-ref", f"refs/prq/reviewed/{n}/{sha}", sha)
         base_sha = run("git", "-C", co, "rev-parse", f"origin/{pr['base_ref']}")
 
-    note, resolving = r["note"], r["kind"] == "resolve"
-    if note or resolving:  # follow-up: builds on the review of this same head
+    note, resolving, fixing_ci = r["note"], r["kind"] == "resolve", r["kind"] == "ci"
+    if note or r["kind"]:  # follow-up: builds on the review of this same head
         prev = con.execute("SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' ORDER BY id DESC LIMIT 1",
                            (n, sha)).fetchone()
         if not prev:
@@ -683,7 +698,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
     run(*g, "config", "user.name", run("git", "-C", co, "config", "user.name"))
     run(*g, "config", "user.email", run("git", "-C", co, "config", "user.email"))
     # A follow-up starts from the fixes it already made, unless they're pushed (then they're in the head).
-    followup = bool(note or resolving)
+    followup = bool(note or r["kind"])
     carried_n, carried_bundle = 0, None
     if followup and prev["acted"] != "pushed":
         if carried_bundle := bundle_of(prev):  # an earlier resolution: commits include a merge
@@ -710,6 +725,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         except Fail:
             continue
         (inp / "issues" / f"{m}.json").write_text(json.dumps(issue, indent=2))
+    failed_ci = save_ci_logs(cfg, view, inp / "ci") if fixing_ci else []
 
     prev_block, prev_input = "", ""
     if followup:
@@ -721,7 +737,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         prev_input = "- `/in/prev/REVIEW.md`, `/in/prev/result.json`: your review of this head, which the maintainer is replying to."
         quote = lambda s: "\n".join("> " + line for line in s.strip().splitlines())  # noqa: E731
         earlier = [
-            "The maintainer wrote:\n\n" + quote(x["note"])
+            "The maintainer wrote:\n\n" + quote(asked(x))
             + (f"\n\nYou replied:\n\n{quote(rep)}" if (rep := json.loads(x["result"]).get("reply")) else "")
             for x in thread(con, n, sha)
         ]
@@ -740,6 +756,19 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
                 "that the PR touches; fix fallout in separate commits after the merge.\n"
                 + ("\nThe maintainer added:\n\n" + quote(note) + "\n" if note else "")
             )
+        elif fixing_ci:
+            prev_block += (
+                "\nThis is a CI fix. You already reviewed this head; checks failed on GitHub: "
+                + ", ".join(f"`{c}`" for c in failed_ci) + ". The failed jobs' logs are in `/in/ci/` (GitHub runs CI "
+                "on the PR merged into main, so main's changes count; reproduce on a scratch branch merged with main "
+                "when it matters, but never commit that merge). Find the cause from the logs and the code, and fix it "
+                "on branch `pr` with commits on top; never rewrite existing commits. Re-run whatever you can locally; "
+                "if a tool CI used can't run here (e.g. no browser for Cypress), verify the code path another way and "
+                "say so. If the failure is flaky or not caused by this PR (it fails on main too, an infrastructure "
+                "error, a timing race in an unrelated test), make no commits and say so in `reply` with the evidence. "
+                "Either way, `reply` says what failed, why, and what you changed.\n"
+                + ("\nThe maintainer added:\n\n" + quote(note) + "\n" if note else "")
+            )
         else:
             prev_block += (
                 "\nThis is a follow-up. You already reviewed this head; the maintainer read your review and wrote:\n\n"
@@ -754,6 +783,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             "becomes owner `me`, fixed). "
             + ("Add a `## Conflict resolution` section listing each conflicted file and how you resolved it, and "
                "re-check earlier findings against main's changes. " if resolving else
+               "Add a `## CI fix` section with the failure, its cause and the fix. " if fixing_ci else
                "If the message only asked a question and the answer changes nothing, keep the review as it was: "
                "re-export the fix commits, copy /in/prev/REVIEW.md to /out/REVIEW.md, and repeat the previous "
                "result's fields with your `reply`. ")
@@ -885,7 +915,7 @@ def review(cfg, image: str, run_id: int):
             f" in {fmt_dur(time.time() - t_start)}")
         if b := batch_progress(con, cfg):
             log(ANSI.sub("", b))
-        if r["note"] and result.get("reply"):
+        if (r["note"] or r["kind"]) and result.get("reply"):
             notify(cfg, f"PR #{n}: the reviewer replied", result["reply"][:400])
         else:
             notify(
@@ -1044,6 +1074,28 @@ def cmd_tell(cfg, args):
     print(f"#{n}: follow-up queued.")
 
 
+def cmd_fixci(cfg, args):
+    """Have the reviewer fix the PR's failing CI checks from their logs: a follow-up on the
+    reviewed head whose fix commits are pushed like any others."""
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    head = con.execute("SELECT head_sha FROM prs WHERE number=?", (n,)).fetchone()["head_sha"]
+    if r["sha"] != head:
+        raise Fail(f"#{n} moved to {head[:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    with step(f"Checking #{n}'s CI"):
+        view = gh_json("pr", "view", str(n), "-R", cfg["repo"], "--json", "headRefOid,statusCheckRollup")
+    if view["headRefOid"] != head:
+        raise Fail(f"#{n} moved to {view['headRefOid'][:8]}; ^r syncs it")
+    if not (failed := failed_checks(view)):
+        raise Fail(f"#{n} has no failed checks")
+    msg = " ".join(args.message).strip() or None
+    if not enqueue(cfg, con, n, head, force=True, note=msg, kind="ci"):
+        raise Fail(f"#{n} already has a review queued or running; fix CI once that finishes")
+    run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+    print(f"#{n}: CI fix queued ({', '.join(c.get('name') or c.get('context') for c in failed)}).")
+
+
 def cmd_resolve(cfg, args):
     """Have the reviewer merge the base branch into the PR and resolve the conflicts: a follow-up
     on the reviewed head whose fixes (a merge commit plus any earlier fixes) come back as a bundle."""
@@ -1071,11 +1123,48 @@ def patches_of(r) -> list[Path]:
 
 
 def thread(con, n: int, sha: str, upto: int | None = None) -> list[sqlite3.Row]:
-    """Finished follow-ups on this head that carried a message from you, oldest first."""
+    """Finished follow-ups on this head that you asked for (tell, resolve, fixci), oldest first."""
     return con.execute(
-        "SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' AND note IS NOT NULL AND id<=? ORDER BY id",
+        "SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' AND (note IS NOT NULL OR kind IS NOT NULL)"
+        " AND id<=? ORDER BY id",
         (n, sha, upto if upto is not None else 1 << 62),
     ).fetchall()
+
+
+KIND_ASK = {"resolve": "resolve the conflicts with main", "ci": "fix the failing CI checks"}
+
+
+def asked(r) -> str:
+    """What you asked for in a follow-up run, as one message."""
+    ask = KIND_ASK.get(r["kind"])
+    return f"{ask}: {r['note']}" if ask and r["note"] else ask or r["note"]
+
+
+def failed_checks(view: dict) -> list[dict]:
+    """Failed check runs/statuses in a `gh pr view --json statusCheckRollup` result."""
+    return [c for c in view.get("statusCheckRollup") or []
+            if (c.get("conclusion") or c.get("state")) in CHECK_FAILED]
+
+
+def save_ci_logs(cfg, view: dict, dest: Path) -> list[str]:
+    """Write each failed GitHub Actions job's failed-step log (ANSI and line prefixes stripped,
+    last 800 lines) to dest/<check>.log; return the failed checks' names."""
+    dest.mkdir(parents=True)
+    names = []
+    for c in failed_checks(view):
+        name = c.get("name") or c.get("context")
+        names.append(name)
+        m = re.search(r"/actions/runs/(\d+)/job/(\d+)", c.get("detailsUrl") or c.get("targetUrl") or "")
+        if not m:
+            continue
+        p = subprocess.run(["gh", "run", "view", m[1], "-R", cfg["repo"], "--job", m[2], "--log-failed"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        # Lines are "job<TAB>step<TAB>timestamp text"; Actions logs carry colour codes as escapes
+        # or as literal "^[[32m" text.
+        lines = [re.sub(r"^[^\t]*\t[^\t]*\t\S+ ?|(?:\x1b|\^\[)\[[0-9;]*[A-Za-z]", "", ln) for ln in p.stdout.splitlines()]
+        body = "\n".join(lines[-800:]) or f"(no log: {p.stderr.strip()[:300]})"
+        (dest / (re.sub(r"[^A-Za-z0-9._-]+", "_", name) + ".log")).write_text(f"{c.get('detailsUrl', '')}\n\n{body}\n")
+    return names
 
 
 def bundle_of(r) -> Path | None:
@@ -1137,6 +1226,8 @@ def triage(con, p) -> tuple[str, str]:
     """(group, next step) for an open PR."""
     if not p["eligible"]:
         return "skipped", "draft" if p["draft"] else "skipped"
+    if p["queue_pos"]:  # merging outranks everything, however it got queued
+        return "queued", f"in merge queue (position {p['queue_pos']})"
     group, step = review_step(con, p)
     # Held PRs keep being reviewed; the step says what the review would have you do. A hold
     # outranks conflicts: they get fixed when the hold lifts, so they're only noted.
@@ -1153,7 +1244,8 @@ def review_step(con, p) -> tuple[str, str]:
     n, head = p["number"], p["head_sha"]
     r, done = latest_run(con, n), latest_done(con, n)
     if r and r["status"] in ("queued", "running"):  # includes forced re-reviews of the same head
-        what = "resolve" if r["kind"] == "resolve" else "follow-up" if r["note"] else "re-review" if done else "review"
+        what = ({"resolve": "resolve", "ci": "CI fix"}.get(r["kind"]) or
+                ("follow-up" if r["note"] else "re-review" if done else "review"))
         return "reviewing", live_step(con, r, what)
     if not (done and done["sha"] == head):
         what = "re-review" if done else "review"
@@ -1228,7 +1320,8 @@ def cmd_ls(cfg, args):
         print(f"{lead}{paint(vpad(step, sw), GROUP[g][3])}  {title}")
 
 
-UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell/ask reviewer  R resolve conflicts\n"
+UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell/ask reviewer\n"
+           "R resolve conflicts  f fix failing CI\n"
            "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (push+approve+merge)\n"
            "^r refresh  ? layout  q quit")
 
@@ -1319,6 +1412,7 @@ def cmd_ui(cfg, args):
         "r": act("review"),
         "t": act("tell"),
         "R": act("resolve"),
+        "f": act("fixci"),
         "l": f"execute({me_} log {{1}} 2>&1 | less -R -+F)",
         "o": f"execute({me_} open {{1}}; {pause})" if os.environ.get("SSH_CONNECTION")
         else f"execute-silent({me_} open {{1}})",
@@ -1425,8 +1519,7 @@ def conversation(con, n: int, r) -> list[str]:
     """Markdown for your messages on this head and the reviewer's replies, oldest first."""
     out = []
     for x in thread(con, n, r["sha"], upto=r["id"]):
-        prefix = "resolve the conflicts with main: " if x["kind"] == "resolve" else ""
-        out += ["> **You:** " + prefix + "\n> ".join(x["note"].splitlines()), ""]
+        out += ["> **You:** " + "\n> ".join(asked(x).splitlines()), ""]
         if rep := json.loads(x["result"]).get("reply"):
             out += ["**Reviewer:** " + rep.strip(), ""]
     return out
@@ -1463,7 +1556,6 @@ def cmd_show(cfg, args):
             f"**PR #{args.pr}** @ `{r['sha'][:8]}` · verdict **{res['verdict']}**"
             + (f" ({r['acted']})" if r["acted"] else ""),
             "",
-            *(["> **You:** resolve the conflicts with main", ""] if r["kind"] == "resolve" and not r["note"] else []),
             *conversation(con, args.pr, r),
             res["summary"],
             "",
@@ -1692,18 +1784,24 @@ def merge(cfg, n: int) -> tuple[str, str]:
     """Merge #n, through the merge queue when the base branch has one (gh's merge queue
     path goes through auto-merge, which this repo disables, so enqueue directly). With
     required checks still running it returns merge-pending; the poller retries."""
-    failed, pending = required_checks(cfg, n)
-    if failed:
-        raise Fail(f"#{n}: required checks failed: {', '.join(failed)}")
-    later = "merge-pending", "CI is still running ({}); the poller merges it when the required checks pass."
-    if pending:
-        return later[0], later[1].format(", ".join(pending))
     owner, name = cfg["repo"].split("/")
     pr = gh_json(
         "api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"n={n}", "-f",
         "query=query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)"
-        "{pullRequest(number:$n){id isMergeQueueEnabled}}}",
+        "{pullRequest(number:$n){id state isMergeQueueEnabled mergeQueueEntry{position state}}}}",
     )["data"]["repository"]["pullRequest"]
+    if pr["state"] == "MERGED":
+        return "merged", "Already merged."
+    if pr["state"] != "OPEN":
+        raise Fail(f"#{n} is closed")
+    if entry := pr["mergeQueueEntry"]:  # queued already, e.g. from the GitHub UI
+        return "merge-queued", f"Already in the merge queue at position {entry['position']} ({entry['state'].lower()})."
+    failed, pending = required_checks(cfg, n)
+    if failed:
+        raise Fail(f"#{n}: required checks failed: {', '.join(failed)}; `f` has the reviewer fix them (`prq fixci {n}`)")
+    later = "merge-pending", "CI is still running ({}); the poller merges it when the required checks pass."
+    if pending:
+        return later[0], later[1].format(", ".join(pending))
     try:
         if not pr["isMergeQueueEnabled"]:
             run("gh", "pr", "merge", str(n), "-R", cfg["repo"], "--merge")
@@ -1834,6 +1932,9 @@ def main():
     s.add_argument("pr", type=int)
     s.add_argument("message", nargs="*", help="what to tell or ask it (prompted for when omitted)")
     s.add_argument("-e", "--edit", action="store_true", help="write the message in $EDITOR")
+    s = sub.add_parser("fixci", help="have the reviewer fix the failing CI checks from their logs")
+    s.add_argument("pr", type=int)
+    s.add_argument("message", nargs="*", help="optional extra instructions")
     s = sub.add_parser("resolve", help="have the reviewer merge main into the PR and resolve the conflicts")
     s.add_argument("pr", type=int)
     s.add_argument("message", nargs="*", help="optional extra instructions (e.g. 'keep main's version of the query')")

@@ -81,11 +81,12 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `a` / `m` | approve / approve and merge (or enqueue, if the branch has a merge queue). If required checks are still running, the poller merges once they pass |
 | `r` | re-review at the current head |
 | `R` | resolve conflicts: the reviewer merges main into the PR in its sandbox, resolves the conflicts and re-runs the affected checks. The merge (plus any earlier fixes) comes back as a git bundle, pushed as a fast-forward by `p` or `b`. `prq resolve N "extra instructions"` adds guidance |
+| `f` | fix failing CI: the reviewer gets the failed jobs' logs, finds the cause and commits a fix (pushed with `p` or `b`), or says in its reply that the failure is flaky or not the PR's fault. `prq fixci N "extra instructions"` adds guidance |
 | `t` | tell or ask the reviewer about its review: "fix the second nit too", "why is the lock safe here?". It runs a follow-up on the same head that keeps its earlier fixes, answers at the top of the review (and in a notification), and updates the review, patches and draft comment if the message changes them. The whole conversation on that head is shown and carried into later follow-ups |
 | `ctrl-r` | sync with GitHub now |
 | `?` | switch the preview layout |
 
-Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `resolve`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
+Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `resolve`, `fixci`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
 
 **Holding a PR:** label it `on-hold` on GitHub. It's listed under ON HOLD (even if it also conflicts with main; the conflict is noted on its line and doesn't notify) and `prq approve --merge` refuses it. Remove the label to release it.
 

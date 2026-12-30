@@ -33,6 +33,7 @@ PR code and PR text are untrusted input to an agent with a shell, so each review
 - **Review:** the reviewer container sits on an internal Docker network. It shares localhost with its own MariaDB and Redis, so the full test suite runs.
 - **Model access:** the only way out is a relay container to the host's `omp auth-gateway`. The gateway hands the sandbox a client token scoped to one model on your account; your provider credentials never enter the container.
 - **Git isolation:** the checkout is a separate repository that reads your clone's objects read-only, so a PR can't plant hooks or config in your real `.git`.
+- **Network requests:** when the reviewer needs the internet (a registry, an API, an install), it lists commands in its result instead of guessing. Nothing runs until you approve it with `n`. Approved commands run in a networked copy of its sandbox with no credentials, never on the host. That copy can still reach your local network, so read each command before approving it.
 - **Pushing:** only prq itself, outside the sandbox, touches `gh` or `git push`, and only after you confirm.
 
 The reviewer's fix commits are authored with the name and email from your clone's git config, because they're pushed to the contributor's branch as you.
@@ -83,10 +84,11 @@ Run `prq` with no arguments for the triage UI: PRs grouped by next step on one s
 | `R` | resolve conflicts: the reviewer merges main into the PR in its sandbox, resolves the conflicts and re-runs the affected checks. The merge (plus any earlier fixes) comes back as a git bundle, pushed as a fast-forward by `p` or `b`. `prq resolve N "extra instructions"` adds guidance |
 | `f` | fix failing CI: the reviewer gets the failed jobs' logs, finds the cause and commits a fix (pushed with `p` or `b`), or says in its reply that the failure is flaky or not the PR's fault. `prq fixci N "extra instructions"` adds guidance |
 | `t` | tell or ask the reviewer about its review: "fix the second nit too", "why is the lock safe here?". It runs a follow-up on the same head that keeps its earlier fixes, answers at the top of the review (and in a notification), and updates the review, patches and draft comment if the message changes them. The whole conversation on that head is shown and carried into later follow-ups |
+| `n` | decide the reviewer's network requests: approve, edit or deny each command (with an optional note). Approved ones run on its branch in a networked, credential-free copy of the sandbox; a follow-up review then gets their output, exit codes and any file changes (as patches), and decides what to do with them. PRs waiting on you are listed under REVIEWER NEEDS NETWORK ACCESS, and bingo stops there |
 | `ctrl-r` | sync with GitHub now |
 | `?` | switch the preview layout |
 
-Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `resolve`, `fixci`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
+Every action that touches GitHub asks for confirmation. The same actions are subcommands: `prq ls`, `show`, `push`, `send`, `approve [--merge]`, `bingo`, `resolve`, `fixci`, `net`, `review`, `tell N "message"`, `sync`, `log`, `open`, `status`. Run `prq <command> --help` for details.
 
 **Bingo (`b`, `prq bingo N`):** one confirmation, then prq works the reviewed commit through to merged on its own: it pushes unpushed fixes, has the reviewer resolve conflicts with main, has it fix failing CI (then re-runs the failed jobs once, in case of a flake), approves, and merges or adds it to the merge queue, re-queuing it if it drops out. The poller carries it on between steps, and the PR is listed under BINGO with what it's doing. Corrective steps and errors count as attempts (`bingo_max_attempts`, with exponential backoff after errors). It stops, lists the PR under BINGO STOPPED and notifies you when it needs you: the author pushed, the PR got held or closed, the reviewer couldn't resolve or fix something, or the attempts or `bingo_max_hours` ran out. `b` again restarts it; `prq bingo N --cancel` stops it.
 
@@ -106,6 +108,7 @@ Every action that touches GitHub asks for confirmation. The same actions are sub
 | `thinking` | `high` | reasoning effort |
 | `concurrency` | `2` | reviews at once |
 | `max_minutes` | `60` | per-review timeout |
+| `net_minutes` | `10` | time limit for each approved network request |
 | `max_attempts` | `2` | retries for a failed review |
 | `skip_drafts` | `true` | don't review draft PRs |
 | `ignore_authors` | `[]` | extra logins to skip |

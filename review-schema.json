@@ -1,9 +1,21 @@
 {
   "type": "object",
-  "required": ["verdict", "summary", "findings", "fix_commits", "author_comment", "checks"],
+  "required": [
+    "verdict",
+    "summary",
+    "findings",
+    "fix_commits",
+    "author_comment",
+    "checks"
+  ],
   "properties": {
     "verdict": {
-      "enum": ["approve", "approve_with_fixes", "request_changes", "close"]
+      "enum": [
+        "approve",
+        "approve_with_fixes",
+        "request_changes",
+        "close"
+      ]
     },
     "summary": {
       "type": "string",
@@ -13,13 +25,37 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["severity", "owner", "title", "where", "fixed"],
+        "required": [
+          "severity",
+          "owner",
+          "title",
+          "where",
+          "fixed"
+        ],
         "properties": {
-          "severity": { "enum": ["blocker", "major", "minor", "nit"] },
-          "owner": { "enum": ["me", "author"] },
-          "title": { "type": "string" },
-          "where": { "type": "string" },
-          "fixed": { "type": "boolean" }
+          "severity": {
+            "enum": [
+              "blocker",
+              "major",
+              "minor",
+              "nit"
+            ]
+          },
+          "owner": {
+            "enum": [
+              "me",
+              "author"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "where": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "boolean"
+          }
         }
       }
     },
@@ -39,11 +75,45 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["command", "result"],
+        "required": [
+          "command",
+          "result"
+        ],
         "properties": {
-          "command": { "type": "string" },
-          "result": { "enum": ["pass", "fail", "not_run"] },
-          "note": { "type": "string" }
+          "command": {
+            "type": "string"
+          },
+          "result": {
+            "enum": [
+              "pass",
+              "fail",
+              "not_run"
+            ]
+          },
+          "note": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "network_requests": {
+      "type": "array",
+      "description": "Commands that need internet access to settle something, for the maintainer to approve (see Network requests). Empty when none.",
+      "items": {
+        "type": "object",
+        "required": [
+          "command",
+          "why"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "A bash script, run with cwd /work."
+          },
+          "why": {
+            "type": "string",
+            "description": "One line: what it settles."
+          }
         }
       }
     }

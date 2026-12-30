@@ -52,6 +52,8 @@ DEFAULTS = {
     "thinking": "high",
     "concurrency": 2,
     "max_minutes": 60,
+    # Time limit for each approved network request (`prq net`).
+    "net_minutes": 10,
     "max_attempts": 2,
     "skip_drafts": True,
     "ignore_authors": [],
@@ -139,6 +141,11 @@ def db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS bingo(
             pr INTEGER PRIMARY KEY, sha TEXT, started REAL, attempts INT, next_at REAL,
             state TEXT, stopped TEXT, updated REAL, rerun_sha TEXT);
+        -- Commands a review asked to run with network access (`prq net`). status: pending,
+        -- approved, denied, ran. command is what runs: requested, or your edit of it.
+        CREATE TABLE IF NOT EXISTS net_requests(
+            id INTEGER PRIMARY KEY, run INT, pr INT, idx INT, requested TEXT, command TEXT, why TEXT,
+            status TEXT, note TEXT, exit INT, seconds REAL, created REAL, decided REAL, ran_in INT);
         """
     )
     cols = {r["name"] for r in con.execute("PRAGMA table_info(prs)")}
@@ -172,7 +179,8 @@ def log(msg: str):
 ANSI = re.compile(r"\033\[[0-9;]*m")
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # Review phases in order, with the label shown for each.
-PHASES = [("inputs", "PR data"), ("deps", "dependencies"), ("services", "test DB"), ("review", "review")]
+PHASES = [("inputs", "PR data"), ("deps", "dependencies"), ("net", "network requests"), ("services", "test DB"),
+          ("review", "review")]
 _term = threading.Lock()  # serialises log lines and live status redraws
 _status_line = threading.Event()  # set while a live status line owns the bottom of the terminal
 
@@ -272,9 +280,10 @@ def live_block(con, r, prev) -> str:
     left = pg["typical"] - pg["elapsed"]
     eta = f"~{fmt_dur(left)} left" if left > 0 else f"{fmt_dur(-left)} over the usual {fmt_dur(pg['typical'])}"
     out = [f"● {what} #{r['pr']} @ {r['sha'][:8]}  {bar(pg['frac'], 24)}  {fmt_dur(pg['elapsed'])}, {eta}", ""]
-    at = [k for k, _ in PHASES].index(pg["phase"])
+    phases = [ph for ph in PHASES if ph[0] != "net" or r["kind"] == "net"]
+    at = [k for k, _ in phases].index(pg["phase"])
     marks = []
-    for i, (_, label) in enumerate(PHASES):
+    for i, (_, label) in enumerate(phases):
         if i < at:
             marks.append(f"\033[32m✓\033[0m {label}")
         elif i == at:
@@ -680,7 +689,7 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
         run("git", "-C", co, "update-ref", f"refs/prq/reviewed/{n}/{sha}", sha)
         base_sha = run("git", "-C", co, "rev-parse", f"origin/{pr['base_ref']}")
 
-    note, resolving, fixing_ci = r["note"], r["kind"] == "resolve", r["kind"] == "ci"
+    note, resolving, fixing_ci, netting = r["note"], r["kind"] == "resolve", r["kind"] == "ci", r["kind"] == "net"
     if note or r["kind"]:  # follow-up: builds on the review of this same head
         prev = con.execute("SELECT * FROM runs WHERE pr=? AND sha=? AND status='done' ORDER BY id DESC LIMIT 1",
                            (n, sha)).fetchone()
@@ -737,6 +746,14 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             continue
         (inp / "issues" / f"{m}.json").write_text(json.dumps(issue, indent=2))
     failed_ci = save_ci_logs(cfg, view, inp / "ci") if fixing_ci else []
+    net_reqs = con.execute("SELECT * FROM net_requests WHERE run=? AND status IN ('approved','denied') ORDER BY idx",
+                           (prev["id"],)).fetchall() if netting else []
+    if net_reqs:
+        (inp / "net").mkdir()
+        for q in net_reqs:
+            (inp / "net" / f"{q['idx']}.sh").write_text(q["command"] + "\n")
+            (inp / "net" / f"{q['idx']}.json").write_text(json.dumps(
+                {k: q[k] for k in ("idx", "why", "requested", "command", "status", "note")}, indent=2))
 
     prev_block, prev_input = "", ""
     if followup:
@@ -767,6 +784,27 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
                 "that the PR touches; fix fallout in separate commits after the merge.\n"
                 + ("\nThe maintainer added:\n\n" + quote(note) + "\n" if note else "")
             )
+        elif netting:
+            lines = []
+            for q in net_reqs:
+                b = f"/in/net/{q['idx']}"
+                if q["status"] == "approved":
+                    lines.append(
+                        f"- Request {q['idx']} ({q['why']}): approved"
+                        + (" after the maintainer edited the command" if q["command"] != q["requested"] else "")
+                        + f". It ran `{b}.sh`; output in `{b}.out`, exit code and time in `{b}.json`, and the file "
+                        f"changes it made, if any, in `{b}.patch` (not applied).")
+                else:
+                    lines.append(f"- Request {q['idx']} ({q['why']}): denied"
+                                 + (f". The maintainer said: {q['note']}" if q["note"] else "") + ".")
+            prev_block += (
+                "\nThis is a follow-up with the results of the network requests from that review. The approved "
+                "commands ran in a copy of this sandbox with internet access, at your branch `pr` with your fix "
+                "commits:\n\n" + "\n".join(lines) + "\n\nUse the results to settle what you asked them for. Apply a "
+                "patch only if it's right, as a fix commit of your own (`git apply`, then commit). Don't request a "
+                "denied command again unless the maintainer's note invites it. `reply` says what the results showed "
+                "and what you did about them.\n"
+            )
         elif fixing_ci:
             prev_block += (
                 "\nThis is a CI fix. You already reviewed this head; checks failed on GitHub: "
@@ -795,6 +833,8 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
             + ("Add a `## Conflict resolution` section listing each conflicted file and how you resolved it, and "
                "re-check earlier findings against main's changes. " if resolving else
                "Add a `## CI fix` section with the failure, its cause and the fix. " if fixing_ci else
+               "Add a `## Network requests` section: each request, what it showed, and what you concluded. "
+               if netting else
                "If the message only asked a question and the answer changes nothing, keep the review as it was: "
                "re-export the fix commits, copy /in/prev/REVIEW.md to /out/REVIEW.md, and repeat the previous "
                "result's fields with your `reply`. ")
@@ -828,10 +868,58 @@ def prepare_inputs(cfg, con, r, pr, rundir: Path) -> dict:
     prompt = PROMPT.substitute(
         number=n, repo=cfg["repo"], title=pr["title"], author=pr["author"], sha=sha, base_sha=base_sha,
         maintainer=run("git", "-C", co, "config", "user.name"), prev_block=prev_block, prev_input=prev_input,
+        net_minutes=cfg["net_minutes"],
     )
     (inp / "prompt.md").write_text(prompt)
     con.execute("UPDATE runs SET prev_sha=?, base_sha=? WHERE id=?", (prev_sha, base_sha, r["id"]))
-    return {"prompt": prompt, "base_sha": base_sha}
+    return {"prompt": prompt, "base_sha": base_sha, "net": [q for q in net_reqs if q["status"] == "approved"]}
+
+
+def run_net_requests(cfg, con, reqs, rundir: Path, image: str, name: str, common: list, run_id: int):
+    """Run approved network requests one at a time on /work in a networked copy of the sandbox
+    (no credentials). Save each one's output and the file changes it made, then undo them."""
+    g = ["git", "-C", rundir / "repo", "-c", "core.hooksPath=/dev/null"]
+    # Snapshots of /work in a private index, so a command's changes are told apart from what
+    # dependency prep left in the tree (e.g. a pnpm store); ignored files (deps) aren't tracked.
+    idx = {**os.environ, "GIT_INDEX_FILE": str(rundir / "net.index"), "GIT_LFS_SKIP_SMUDGE": "1"}
+
+    def snapshot() -> str:
+        run(*g, "add", "-A", env=idx)
+        return run(*g, "write-tree", env=idx)
+    before = snapshot()
+    for q in reqs:
+        base = rundir / "in/net" / str(q["idx"])
+        cname = f"{name}-net{q['idx']}"
+        t0 = time.time()
+        with open(f"{base}.out", "w") as f:
+            try:
+                code = subprocess.run(
+                    ["docker", "run", "--name", cname, "--network", "bridge", "--cap-drop", "ALL",
+                     "--security-opt", "no-new-privileges", "--memory", cfg["memory"], "--cpus", str(cfg["cpus"]),
+                     "--pids-limit", "4096", *common, image, "bash", "-c", q["command"]],
+                    stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=cfg["net_minutes"] * 60,
+                ).returncode
+            except subprocess.TimeoutExpired:
+                code = None
+                f.write(f"\n[prq: stopped after {cfg['net_minutes']} minutes]\n")
+            finally:
+                docker_rm(cname)
+        out = Path(f"{base}.out")
+        lines = out.read_text(errors="replace").splitlines()
+        if len(lines) > 2000:
+            out.write_text("\n".join([*lines[:200], f"[prq: {len(lines) - 2000} lines cut]", *lines[-1800:]]) + "\n")
+        patch = Path(f"{base}.patch")
+        if (after := snapshot()) != before:
+            with open(patch, "w") as f:
+                run(*g, "diff", "--binary", before, after, stdout=f)
+            run(*g, "read-tree", "-u", "--reset", before, env=idx)  # undo, back to the snapshot
+        seconds = round(time.time() - t0, 1)
+        info = json.loads(Path(f"{base}.json").read_text())
+        info.update(exit=code, seconds=seconds, patch=patch.exists())
+        Path(f"{base}.json").write_text(json.dumps(info, indent=2))
+        con.execute("UPDATE net_requests SET status='ran', exit=?, seconds=?, ran_in=? WHERE id=?",
+                    (code, seconds, run_id, q["id"]))
+    Path(idx["GIT_INDEX_FILE"]).unlink(missing_ok=True)
 
 
 def review(cfg, image: str, run_id: int):
@@ -866,6 +954,9 @@ def review(cfg, image: str, run_id: int):
                 image, "bash", "/opt/prq/prep.sh", stdout=f, stderr=subprocess.STDOUT, timeout=1800)
         run("docker", "commit", f"{name}-prep", runimg)
         docker_rm(f"{name}-prep")
+        if ctx["net"]:  # approved network requests, on the same deps
+            phase("net")
+            run_net_requests(cfg, con, ctx["net"], rundir, runimg, name, common, run_id)
 
         # 2. Offline network: test DB and Redis, plus the relay to the gateway.
         phase("services")
@@ -920,6 +1011,10 @@ def review(cfg, image: str, run_id: int):
             "UPDATE runs SET status='done', finished=?, verdict=?, summary=?, result=? WHERE id=?",
             (time.time(), result["verdict"], result["summary"], json.dumps(result), run_id),
         )
+        net = result.get("network_requests") or []
+        for i, q in enumerate(net, 1):
+            con.execute("INSERT INTO net_requests(run, pr, idx, requested, command, why, status, created)"
+                        " VALUES(?,?,?,?,?,?,'pending',?)", (run_id, n, i, q["command"], q["command"], q["why"], time.time()))
         mine = sum(f["owner"] == "me" for f in result["findings"])
         theirs = len(result["findings"]) - mine
         patches = (result["fix_commits"] if (rundir / "out/fixes.bundle").exists()
@@ -928,7 +1023,10 @@ def review(cfg, image: str, run_id: int):
             f" in {fmt_dur(time.time() - t_start)}")
         if b := batch_progress(con, cfg):
             log(ANSI.sub("", b))
-        if (r["note"] or r["kind"]) and result.get("reply"):
+        if net:
+            notify(cfg, f"PR #{n}: the reviewer needs network access",
+                   "\n".join(f"{i}. {q['why']}" for i, q in enumerate(net, 1))[:400])
+        elif (r["note"] or r["kind"]) and result.get("reply"):
             notify(cfg, f"PR #{n}: the reviewer replied", result["reply"][:400])
         else:
             notify(
@@ -1141,6 +1239,63 @@ def cmd_resolve(cfg, args):
     print(f"#{n}: conflict resolution queued.")
 
 
+def cmd_net(cfg, args):
+    """Decide the reviewer's network requests one by one: approve, edit or deny. Approved commands
+    run in a networked copy of its sandbox (no credentials), then a follow-up review gets the results."""
+    con = db()
+    n = args.pr
+    r = require_done(con, n)
+    head = con.execute("SELECT head_sha FROM prs WHERE number=?", (n,)).fetchone()["head_sha"]
+    if r["sha"] != head:
+        raise Fail(f"#{n} moved to {head[:8]} since the review of {r['sha'][:8]}; wait for the re-review")
+    if not (reqs := pending_requests(con, r)):
+        raise Fail(f"#{n} has no network requests waiting")
+    if latest_run(con, n)["status"] in ("queued", "running"):
+        raise Fail(f"#{n} has a review queued or running; decide once it finishes")
+    print(f"The reviewer of #{n} asks to run {plural(len(reqs), 'command')} with internet access. Approved commands "
+          "run on its branch in a copy of its sandbox: no credentials, but it can reach your local network. "
+          "The results go back to it in a follow-up review.")
+    decided = []
+    try:
+        for i, q in enumerate(reqs, 1):
+            cmd = q["command"]
+            while True:
+                print(f"\n\033[1m[{i}/{len(reqs)}] {q['why']}\033[0m\n")
+                print("\n".join("    " + ln for ln in cmd.splitlines()))
+                ans = input("\nRun it? [y]es / [n]o / [e]dit: ").strip().lower()
+                if ans in ("y", "yes"):
+                    decided.append((q, "approved", cmd, None))
+                    break
+                if ans in ("n", "no"):
+                    decided.append((q, "denied", cmd, input("Why not? (told to the reviewer; optional): ").strip() or None))
+                    break
+                if ans in ("e", "edit"):
+                    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+                        f.write(cmd + "\n")
+                    subprocess.run([os.environ.get("EDITOR", "vi"), f.name])
+                    cmd = Path(f.name).read_text().strip() or cmd
+                    os.unlink(f.name)
+    except EOFError:
+        print("\nNothing decided.")
+        return
+    t = time.time()
+    for q, status, cmd, note in decided:
+        con.execute("UPDATE net_requests SET status=?, command=?, note=?, decided=? WHERE id=?",
+                    (status, cmd, note, t, q["id"]))
+    if not any(status == "approved" or note for _, status, _, note in decided):
+        print("Nothing approved; the review stands as it was.")
+        return
+    first = lambda c: c.splitlines()[0] + (" …" if "\n" in c else "")  # noqa: E731
+    summary = "\n".join(
+        f"✓ `{first(cmd)}`" if status == "approved" else f"✗ `{first(cmd)}`" + (f" ({note})" if note else "")
+        for _, status, cmd, note in decided)
+    if not enqueue(cfg, con, n, head, force=True, note=summary, kind="net"):
+        raise Fail(f"#{n} already has a review queued or running")
+    run("systemctl", "--user", "start", "--no-block", "prq-poll.service", check=False)
+    k = sum(status == "approved" for _, status, _, _ in decided)
+    print(f"#{n}: {plural(k, 'command')} will run, then a follow-up review gets the results.")
+
+
 def latest_run(con, n: int):
     return con.execute("SELECT * FROM runs WHERE pr=? ORDER BY id DESC LIMIT 1", (n,)).fetchone()
 
@@ -1165,7 +1320,7 @@ def thread(con, n: int, sha: str, upto: int | None = None) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-KIND_ASK = {"resolve": "resolve the conflicts with main", "ci": "fix the failing CI checks"}
+KIND_ASK = {"resolve": "resolve the conflicts with main", "ci": "fix the failing CI checks", "net": "network requests"}
 
 
 def asked(r) -> str:
@@ -1238,6 +1393,7 @@ GROUPS = [
     ("push", "PUSH FIXES, THEN MERGE", "push", "33"),
     ("send", "SEND BACK", "send back", "35"),
     ("updated", "AUTHOR PUSHED SINCE YOUR REVIEW", "updated", "36"),
+    ("net", "REVIEWER NEEDS NETWORK ACCESS", "network?", "94"),
     ("close", "CLOSE?", "close?", "31"),
     ("bingostop", "BINGO STOPPED: NEEDS YOU", "bingo stop", "31"),
     ("conflicts", "CONFLICTS WITH MAIN", "conflicts", "31"),
@@ -1256,6 +1412,11 @@ GROUP = {g[0]: g for g in GROUPS}
 
 def plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 'es' if word.endswith('x') else 's'}"
+
+
+def pending_requests(con, r) -> list[sqlite3.Row]:
+    """A finished run's network requests still waiting for your decision."""
+    return con.execute("SELECT * FROM net_requests WHERE run=? AND status='pending' ORDER BY idx", (r["id"],)).fetchall()
 
 
 def triage(con, p) -> tuple[str, str]:
@@ -1290,11 +1451,11 @@ def review_step(con, p) -> tuple[str, str]:
     n, head = p["number"], p["head_sha"]
     r, done = latest_run(con, n), latest_done(con, n)
     if r and r["status"] in ("queued", "running"):  # includes forced re-reviews of the same head
-        what = ({"resolve": "resolve", "ci": "CI fix"}.get(r["kind"]) or
+        what = ({"resolve": "resolve", "ci": "CI fix", "net": "network follow-up"}.get(r["kind"]) or
                 ("follow-up" if r["note"] else "re-review" if done else "review"))
         return "reviewing", live_step(con, r, what)
     if r and r["status"] == "failed" and r["sha"] == head:  # newest run; covers failed follow-ups too
-        what = ({"resolve": "resolve", "ci": "CI fix"}.get(r["kind"]) or
+        what = ({"resolve": "resolve", "ci": "CI fix", "net": "network follow-up"}.get(r["kind"]) or
                 ("follow-up" if r["note"] else "re-review" if done else "review"))
         return "failed", f"{what} failed: {(r['error'] or '?').splitlines()[0][:40]}"
     if not (done and done["sha"] == head):
@@ -1308,6 +1469,8 @@ def review_step(con, p) -> tuple[str, str]:
         return "dequeued", "check CI; m re-queues"
     if done["acted"] == "merge-blocked":
         return "blocked", "fix CI; m retries"
+    if k := len(pending_requests(con, done)):
+        return "net", f"decide {plural(k, 'network request')}"
     if done["acted"] == "sent" or (mine == "CHANGES_REQUESTED" and mine_at_head):
         return "waiting", "changes requested"
     res = json.loads(done["result"])
@@ -1368,7 +1531,7 @@ def cmd_ls(cfg, args):
 
 
 UI_KEYS = ("enter review  d patches  c draft comment  o browser  l log  r re-review  t tell/ask reviewer\n"
-           "R resolve conflicts  f fix failing CI\n"
+           "R resolve conflicts  f fix failing CI  n network requests\n"
            "p push fixes  s send back  e edit+send  a approve  m approve+merge  b bingo (get it merged on its own)\n"
            "^r refresh  ? layout  q quit")
 
@@ -1460,6 +1623,7 @@ def cmd_ui(cfg, args):
         "t": act("tell"),
         "R": act("resolve"),
         "f": act("fixci"),
+        "n": act("net"),
         "l": f"execute({me_} log {{1}} 2>&1 | less -R -+F)",
         "o": f"execute({me_} open {{1}}; {pause})" if os.environ.get("SSH_CONNECTION")
         else f"execute-silent({me_} open {{1}})",
@@ -1610,6 +1774,11 @@ def cmd_show(cfg, args):
         for f in res["findings"]:
             head.append(f"- **{f['severity']}** · {f['owner']}{' · fixed' if f['fixed'] else ''}: "
                         f"{f['title']} (`{f['where']}`)")
+        if reqs := pending_requests(con, r):
+            head += ["", f"**The reviewer asks to run {plural(len(reqs), 'command')} with network access** "
+                     "(`n` decides):", ""]
+            for q in reqs:
+                head += [f"**{q['idx']}.** {q['why']}", "", "```sh", q["command"], "```", ""]
         where = out / ("fixes.bundle" if bundle else "patches")
         head += ["", f"**{plural(nfix, 'fix commit')}**: `{where}`" if nfix else "No fix commits.", "", "---", ""]
         text = "\n".join(head) + ((out / "REVIEW.md").read_text() if (out / "REVIEW.md").exists() else "*(no REVIEW.md)*")
@@ -1810,7 +1979,8 @@ def bingo_attempt(cfg, con, n: int, what: str):
 
 
 def run_what(r) -> str:
-    return {"resolve": "conflict resolution", "ci": "CI fix"}.get(r["kind"]) or ("follow-up" if r["note"] else "review")
+    return ({"resolve": "conflict resolution", "ci": "CI fix", "net": "network follow-up"}.get(r["kind"])
+            or ("follow-up" if r["note"] else "review"))
 
 
 def is_ancestor(cfg, a: str, b: str) -> bool:
@@ -1859,6 +2029,8 @@ def bingo_step(cfg, con, b) -> tuple[str, str]:
     p = con.execute("SELECT * FROM prs WHERE number=?", (n,)).fetchone()
     if p["queue_pos"] or done["acted"] == "merge-queued":
         return "wait", "in the merge queue" + (f" (position {p['queue_pos']})" if p["queue_pos"] else "")
+    if pending_requests(con, done):
+        raise BingoStop("the reviewer needs network access; n decides its requests")
 
     if k := pending_fixes(done):
         cmd_push(cfg, argparse.Namespace(pr=n, yes=True))
@@ -2183,6 +2355,8 @@ def main():
     s = sub.add_parser("fixci", help="have the reviewer fix the failing CI checks from their logs")
     s.add_argument("pr", type=int)
     s.add_argument("message", nargs="*", help="optional extra instructions")
+    sub.add_parser("net", help="approve, edit or deny the commands the reviewer asked to run with network "
+                   "access; approved ones run, then a follow-up gets the results").add_argument("pr", type=int)
     s = sub.add_parser("resolve", help="have the reviewer merge main into the PR and resolve the conflicts")
     s.add_argument("pr", type=int)
     s.add_argument("message", nargs="*", help="optional extra instructions (e.g. 'keep main's version of the query')")

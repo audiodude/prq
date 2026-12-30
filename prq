@@ -470,10 +470,11 @@ def sync_prs(cfg, con) -> list[sqlite3.Row]:
             else:
                 sync_my_review(cfg, con, p["number"])
             con.execute("UPDATE prs SET my_review_key=? WHERE number=?", (key, p["number"]))
-    marks = ",".join("?" * len(seen)) or "NULL"
-    con.execute(f"UPDATE prs SET open=0 WHERE number NOT IN ({marks})", seen)
-    con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr NOT IN ({marks})", seen)
-    con.execute(f"DELETE FROM bingo WHERE stopped IS NOT NULL AND pr NOT IN ({marks})", seen)
+    # json_each, not an IN list: with no open PRs, `NOT IN (NULL)` would match nothing.
+    gone = "NOT IN (SELECT value FROM json_each(?))"
+    con.execute(f"UPDATE prs SET open=0 WHERE number {gone}", (json.dumps(seen),))
+    con.execute(f"UPDATE runs SET status='cancelled' WHERE status='queued' AND pr {gone}", (json.dumps(seen),))
+    con.execute(f"DELETE FROM bingo WHERE stopped IS NOT NULL AND pr {gone}", (json.dumps(seen),))
     sync_merge_queue(cfg, con)
     merge_when_green(cfg, con)
     con.execute("INSERT OR REPLACE INTO meta VALUES('synced', '', ?)", (time.time(),))

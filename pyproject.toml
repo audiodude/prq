@@ -1,0 +1,11 @@
+[project]
+name = "prq"
+version = "0"
+requires-python = ">=3.12"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["docker: needs a running Docker daemon (skipped without one)"]

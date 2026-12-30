@@ -128,6 +128,14 @@ These are the wp1-specific parts to change ([generalizing them is tracked here](
 - `review-prompt.md`: the "Environment" section that tells the reviewer what's installed
 - `IMAGE_REPO` in `prq`, and the systemd unit descriptions
 
+## Tests
+
+```sh
+uv run pytest
+```
+
+The tests load `prq` as a module, keep state in a temp dir, and stub GitHub, so they never touch your real queue or any PR. They cover triage, bingo, syncing and the merge queue, follow-up inputs, pushing (against local git repos), and network requests. The test that runs commands in a container needs Docker and is skipped without it. CI runs the suite on every push and PR.
+
 ---
 
 Written with AI assistance (Claude, via omp).
